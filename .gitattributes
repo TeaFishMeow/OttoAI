@@ -1,2 +1,4 @@
 # Preserve the terminal byte streams consumed by the history parser tests.
 *.ansi -text
+# cmd.exe 在 LF 换行的批处理里跳转标签会出错：检出时总是 CRLF
+*.bat text eol=crlf

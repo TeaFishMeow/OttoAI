@@ -1,4 +1,5 @@
 # PyInstaller 打包配置：pyinstaller ShuoDeDaoLi.spec  ->  dist\ShuoDeDaoLi\ShuoDeDaoLi.exe
+# 发布构建先运行 python tools/release.py version-info build/version_info.txt，文件属性里会带上版本号。
 import os
 from PyInstaller.utils.hooks import collect_submodules
 
@@ -7,6 +8,8 @@ try:
     hidden += collect_submodules("winrt")
 except Exception:
     pass
+
+version_file = os.path.abspath(os.path.join("build", "version_info.txt"))
 
 a = Analysis(
     ["launcher.py"],
@@ -18,5 +21,5 @@ a = Analysis(
 )
 pyz = PYZ(a.pure)
 exe = EXE(pyz, a.scripts, [], exclude_binaries=True, name="ShuoDeDaoLi", console=False,
-          icon="assets/icon.ico", upx=False)
+          icon="assets/icon.ico", upx=False, version=version_file if os.path.exists(version_file) else None)
 coll = COLLECT(exe, a.binaries, a.datas, name="ShuoDeDaoLi", upx=False)

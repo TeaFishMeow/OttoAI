@@ -9,6 +9,7 @@ import pytest
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 os.environ["SDD_OCR"] = "none"
 os.environ["SDD_NO_CLI_DETECT"] = "1"   # 测试默认不探测真实 CLI；CLI 测试用假的可执行文件显式注入
+os.environ["SDD_NO_UPDATE_CHECK"] = "1"  # 测试不联网检查更新；升级测试用本地假服务
 # 测试不读使用者真实的 Claude / Codex 会话记录：默认指向空目录，需要记录的测试自己用 monkeypatch 指定
 import atexit  # noqa: E402
 import shutil  # noqa: E402

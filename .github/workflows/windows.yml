@@ -13,6 +13,7 @@ jobs:
     env:
       PYTHONUTF8: '1'
       SDD_NO_CLI_DETECT: '1'
+      SDD_NO_UPDATE_CHECK: '1'
       QT_QPA_PLATFORM: offscreen
     steps:
       - uses: actions/checkout@v4
@@ -31,4 +32,25 @@ jobs:
           $env:SDD_HOME = Join-Path $env:RUNNER_TEMP 'ottoai-profile'
           python -m pytest -q tests --tb=short
       - name: Build Windows application
-        run: python -m PyInstaller --noconfirm ShuoDeDaoLi.spec
+        shell: pwsh
+        run: |
+          python tools/release.py version-info build/version_info.txt
+          python -m PyInstaller --noconfirm ShuoDeDaoLi.spec
+          if ($LASTEXITCODE) { throw 'PyInstaller 失败' }
+          python tools/release.py licenses dist/ShuoDeDaoLi
+          if ($LASTEXITCODE) { throw '许可文件不全' }
+      - name: Build installer (unsigned)
+        shell: pwsh
+        run: |
+          $iscc = 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe'
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress }
+          $v = python -c "import sdd; print(sdd.__version__)"
+          & $iscc "/DAppVersion=$v" "/DSourceDir=$PWD\dist\ShuoDeDaoLi" "/DOutputDir=$PWD\release" installer\OttoAI.iss
+          if ($LASTEXITCODE) { throw 'ISCC 失败' }
+      - name: Self-check of the packaged app
+        shell: pwsh
+        run: |
+          $env:SDD_HOME = Join-Path $env:RUNNER_TEMP 'selfcheck-home'
+          Remove-Item Env:QT_QPA_PLATFORM
+          Start-Process dist\ShuoDeDaoLi\ShuoDeDaoLi.exe -ArgumentList '--selfcheck' -Wait
+          Get-Content (Join-Path $env:SDD_HOME 'selfcheck.txt')

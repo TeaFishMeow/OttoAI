@@ -1,0 +1,317 @@
+name: Release
+# 推送版本标签（v0.8.0、v0.8.1-rc.1 …）即可：
+#   build   测试 → 打包 → 签名 → 便携包 / 安装包 / 源码 / 第三方声明 / Qt 对应源码 / 校验清单 → 草稿 Release
+#   verify  从草稿 Release 下载 → 校验和、签名 → 静默安装、自检、单实例、覆盖升级、卸载 → 便携包启动
+#   publish 自检通过后发布（在仓库 Settings → Environments → release 里可以要求人工批准）
+# 签名需要仓库 Secrets：WINDOWS_CERT_PFX_BASE64（PFX 文件的 base64）和 WINDOWS_CERT_PASSWORD。
+# 没有配置时正式标签会失败；手动运行（workflow_dispatch）可以勾选 allow_unsigned 做演练。
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 与源码一致的版本标签，例如 v0.8.0（演练可在打标签前运行）
+        required: true
+      allow_unsigned:
+        description: 没有签名证书时也继续（只用于演练，产物不要发布）
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  TAG: ${{ github.event.inputs.tag || github.ref_name }}
+  PYTHONUTF8: '1'
+  SDD_NO_CLI_DETECT: '1'
+  SDD_NO_UPDATE_CHECK: '1'
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 60
+    outputs:
+      version: ${{ steps.tag.outputs.version }}
+      prerelease: ${{ steps.tag.outputs.prerelease }}
+      signed: ${{ steps.cert.outputs.signed }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.allow_unsigned && github.sha || env.TAG }}
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            constraints-windows.txt
+      - name: Tag matches sdd.__version__
+        id: tag
+        run: python tools/release.py check-tag "$env:TAG"
+      - name: LICENSE is the GPLv3 text
+        shell: pwsh
+        run: |
+          $t = Get-Content -Raw LICENSE
+          if ($t -notmatch 'GNU GENERAL PUBLIC LICENSE' -or $t -notmatch 'Version 3, 29 June 2007') { throw 'LICENSE 不是 GPLv3 全文' }
+      - name: Install build and test dependencies
+        run: python -m pip install -c constraints-windows.txt -r requirements.txt pytest pyinstaller
+      - name: Run tests in a fresh profile
+        shell: pwsh
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          $env:SDD_HOME = Join-Path $env:RUNNER_TEMP 'ottoai-profile'
+          python -m pytest -q tests --tb=short
+
+      - name: Signing certificate
+        id: cert
+        shell: pwsh
+        env:
+          PFX: ${{ !inputs.allow_unsigned && secrets.WINDOWS_CERT_PFX_BASE64 || '' }}
+          PFX_PASSWORD: ${{ !inputs.allow_unsigned && secrets.WINDOWS_CERT_PASSWORD || '' }}
+          ALLOW_UNSIGNED: ${{ github.event.inputs.allow_unsigned }}
+        run: |
+          if (-not $env:PFX) {
+            if ($env:ALLOW_UNSIGNED -eq 'true') {
+              Write-Warning '没有签名证书：本次产物未签名，只能用于演练'
+              "signed=false" >> $env:GITHUB_OUTPUT
+              exit 0
+            }
+            throw '缺少 WINDOWS_CERT_PFX_BASE64：正式版本必须签名'
+          }
+          $pfx = Join-Path $env:RUNNER_TEMP 'cert.pfx'
+          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:PFX))
+          $signtool = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe' |
+            Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $signtool) { throw '找不到 signtool.exe' }
+          try {
+            $password = ConvertTo-SecureString -String $env:PFX_PASSWORD -AsPlainText -Force
+            $cert = Import-PfxCertificate -FilePath $pfx -CertStoreLocation Cert:\CurrentUser\My -Password $password |
+              Where-Object HasPrivateKey | Select-Object -First 1
+            if (-not $cert) { throw 'PFX 缺少签名证书私钥' }
+            "CERT_THUMBPRINT=$($cert.Thumbprint)" >> $env:GITHUB_ENV
+          } finally { Remove-Item -LiteralPath $pfx -Force }
+          "SIGNTOOL=$($signtool.FullName)" >> $env:GITHUB_ENV
+          "signed=true" >> $env:GITHUB_OUTPUT
+
+      - name: Build application
+        shell: pwsh
+        run: |
+          python tools/release.py version-info build/version_info.txt
+          if ($LASTEXITCODE) { throw 'version-info 失败' }
+          python -m PyInstaller --noconfirm ShuoDeDaoLi.spec
+          if ($LASTEXITCODE) { throw 'PyInstaller 失败' }
+          python tools/release.py licenses dist/ShuoDeDaoLi
+          if ($LASTEXITCODE) { throw '许可文件不全' }
+
+      - name: Sign application
+        if: steps.cert.outputs.signed == 'true'
+        shell: pwsh
+        run: |
+          & $env:SIGNTOOL sign /fd sha256 /tr http://timestamp.digicert.com /td sha256 /sha1 $env:CERT_THUMBPRINT dist\ShuoDeDaoLi\ShuoDeDaoLi.exe
+          if ($LASTEXITCODE) { throw 'signtool 失败' }
+
+      - name: Portable ZIP, source, licenses
+        shell: pwsh
+        run: |
+          $v = '${{ steps.tag.outputs.version }}'
+          New-Item -ItemType Directory -Force release, stage | Out-Null
+          Copy-Item -Recurse dist\ShuoDeDaoLi "stage\OttoAI-$v"
+          7z a -tzip -mx=7 "release\OttoAI-$v-windows-x64.zip" ".\stage\OttoAI-$v" | Out-Null
+          if ($LASTEXITCODE) { throw '7z 失败' }
+          7z a -tzip "release\OttoAI-$v-licenses.zip" .\dist\ShuoDeDaoLi\licenses .\dist\ShuoDeDaoLi\LICENSE.txt .\dist\ShuoDeDaoLi\THIRD_PARTY.md | Out-Null
+          git archive --format=tar.gz --prefix="OttoAI-$v/" -o "release/OttoAI-$v-source.tar.gz" HEAD
+
+      - name: Installer
+        shell: pwsh
+        run: |
+          $iscc = 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe'
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress; if ($LASTEXITCODE) { throw 'Inno Setup 安装失败' } }
+          $isccArgs = @("/DAppVersion=${{ steps.tag.outputs.version }}", "/DSourceDir=$PWD\dist\ShuoDeDaoLi", "/DOutputDir=$PWD\release")
+          if ('${{ steps.cert.outputs.signed }}' -eq 'true') {
+            $isccArgs += '/DSign'
+            $isccArgs += "/Ssigntool=`$q$env:SIGNTOOL`$q sign /fd sha256 /tr http://timestamp.digicert.com /td sha256 /sha1 $env:CERT_THUMBPRINT `$f"
+          }
+          & $iscc @isccArgs installer\OttoAI.iss
+          if ($LASTEXITCODE) { throw 'ISCC 失败' }
+
+      - name: Qt corresponding source
+        run: python tools/release.py qt-sources release
+
+      - name: Notes and checksums
+        run: |
+          python tools/release.py notes "$env:TAG" release-notes.md
+          python tools/release.py sums release
+
+      - name: Remove signing certificate
+        if: always()
+        shell: pwsh
+        run: if ($env:CERT_THUMBPRINT) { Remove-Item -LiteralPath "Cert:\CurrentUser\My\$env:CERT_THUMBPRINT" -DeleteKey }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ steps.tag.outputs.version }}
+          path: |
+            release/*
+            release-notes.md
+
+      - name: Create or update draft release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $v = '${{ steps.tag.outputs.version }}'
+          $existing = gh release view $env:TAG --json isDraft 2>$null | ConvertFrom-Json
+          if ($existing -and -not $existing.isDraft) { throw "$env:TAG 已经发布，不会覆盖已发布的 Release" }
+          if ($existing) {
+            gh release edit $env:TAG --target (git rev-parse HEAD) --notes-file release-notes.md
+            gh release upload $env:TAG (Get-ChildItem release).FullName --clobber
+          } else {
+            $pre = @(); if ('${{ steps.tag.outputs.prerelease }}' -eq 'true') { $pre = @('--prerelease') }
+            gh release create $env:TAG --draft --target (git rev-parse HEAD) --title "说的道理 OttoAI $v" --notes-file release-notes.md @pre (Get-ChildItem release).FullName
+          }
+          if ($LASTEXITCODE) { throw 'gh release 失败' }
+
+  verify:
+    needs: build
+    runs-on: windows-2022
+    timeout-minutes: 30
+    env:
+      V: ${{ needs.build.outputs.version }}
+      SIGNED: ${{ needs.build.outputs.signed }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Download from the draft release
+        shell: pwsh
+        run: |
+          gh release download $env:TAG --repo $env:GITHUB_REPOSITORY --dir dl
+          if ($LASTEXITCODE) { throw '下载草稿 Release 失败' }
+          Get-ChildItem dl | Format-Table Name, Length
+
+      - name: Checksums
+        shell: pwsh
+        run: |
+          $lines = Get-Content dl\SHA256SUMS.txt | Where-Object { $_ }
+          $listed = @()
+          foreach ($l in $lines) {
+            $hash, $name = $l -split '\s+\*?', 2
+            $listed += $name
+            $got = (Get-FileHash "dl\$name" -Algorithm SHA256).Hash.ToLower()
+            if ($got -ne $hash) { throw "$name 校验值不一致" }
+          }
+          foreach ($f in Get-ChildItem dl -File) {
+            if ($f.Name -ne 'SHA256SUMS.txt' -and $listed -notcontains $f.Name) { throw "$($f.Name) 不在 SHA256SUMS.txt 里" }
+          }
+          foreach ($need in "OttoAI-$env:V-windows-x64-setup.exe", "OttoAI-$env:V-windows-x64.zip",
+                            "OttoAI-$env:V-source.tar.gz", "OttoAI-$env:V-licenses.zip") {
+            if ($listed -notcontains $need) { throw "缺少 $need" }
+          }
+          if (-not ($listed | Where-Object { $_ -like 'pyside-setup-everywhere-src-*' })) { throw '缺少 Qt for Python 对应源码' }
+
+      - name: Signatures
+        shell: pwsh
+        run: |
+          7z x "dl\OttoAI-$env:V-windows-x64.zip" -oportable | Out-Null
+          $exe = "portable\OttoAI-$env:V\ShuoDeDaoLi.exe"
+          if (-not (Test-Path $exe)) { throw '便携包结构不对：应为 OttoAI-<版本>\ShuoDeDaoLi.exe' }
+          foreach ($f in "dl\OttoAI-$env:V-windows-x64-setup.exe", $exe) {
+            $s = Get-AuthenticodeSignature $f
+            Write-Host "$f : $($s.Status) $($s.SignerCertificate.Subject)"
+            if ($env:SIGNED -eq 'true' -and $s.Status -ne 'Valid') { throw "$f 签名无效：$($s.Status)" }
+          }
+          $pv = (Get-Item $exe).VersionInfo.ProductVersion
+          if ($pv -ne $env:V) { throw "exe 版本是 $pv，应为 $env:V" }
+
+      - name: Upgrade over the previous stable installer
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'OttoAI-installed'
+          $prev = gh release list --repo $env:GITHUB_REPOSITORY --exclude-drafts --exclude-pre-releases --limit 1 --json tagName | ConvertFrom-Json
+          if ($prev -and $prev[0].tagName -ne $env:TAG) {
+            $pv = $prev[0].tagName.TrimStart('v')
+            gh release download $prev[0].tagName --repo $env:GITHUB_REPOSITORY --pattern "OttoAI-$pv-windows-x64-setup.exe" --dir prev 2>$null
+            if (Test-Path "prev\OttoAI-$pv-windows-x64-setup.exe") {
+              $p = Start-Process "prev\OttoAI-$pv-windows-x64-setup.exe" -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/NOLAUNCH=1',"/DIR=$dir" -Wait -PassThru
+              if ($p.ExitCode) { throw "旧版 $pv 安装失败：$($p.ExitCode)" }
+              Write-Host "已安装旧版 $pv，接下来覆盖安装 $env:V"
+            } else { Write-Host "上一版 $pv 没有安装包，跳过覆盖升级" }
+          } else { Write-Host '还没有已发布的稳定版，跳过覆盖升级' }
+          exit 0
+
+      - name: Silent install
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'OttoAI-installed'
+          $p = Start-Process "dl\OttoAI-$env:V-windows-x64-setup.exe" -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/NOLAUNCH=1',"/DIR=$dir","/LOG=$env:RUNNER_TEMP\setup.log" -Wait -PassThru
+          if ($p.ExitCode) { Get-Content "$env:RUNNER_TEMP\setup.log" -Tail 40; throw "安装失败：$($p.ExitCode)" }
+          foreach ($f in 'ShuoDeDaoLi.exe', 'unins000.exe', 'LICENSE.txt', 'THIRD_PARTY.md', 'licenses\MANIFEST.txt') {
+            if (-not (Test-Path (Join-Path $dir $f))) { throw "安装目录缺少 $f" }
+          }
+          $pv = (Get-Item "$dir\ShuoDeDaoLi.exe").VersionInfo.ProductVersion
+          if ($pv -ne $env:V) { throw "安装后的版本是 $pv，应为 $env:V" }
+          "APP_DIR=$dir" >> $env:GITHUB_ENV
+
+      - name: Self-check of the installed app
+        shell: pwsh
+        run: |
+          $env:SDD_HOME = Join-Path $env:RUNNER_TEMP 'selfcheck-home'
+          $p = Start-Process "$env:APP_DIR\ShuoDeDaoLi.exe" -ArgumentList '--selfcheck' -Wait -PassThru
+          $report = Join-Path $env:SDD_HOME 'selfcheck.txt'
+          if (-not (Test-Path $report)) { throw '自检没有生成报告' }
+          Get-Content $report
+          if (-not (Select-String -Path $report -SimpleMatch "ShuoDeDaoLi $env:V selfcheck")) { throw '自检报告里的版本不对' }
+          if (-not (Select-String -Path $report -SimpleMatch 'RESULT: ALL OK')) {
+            throw '打包版自检失败'
+          }
+
+      - name: Launch and single instance
+        shell: pwsh
+        run: |
+          function Smoke($exe, $dataHome) {
+            $env:SDD_HOME = $dataHome
+            $first = Start-Process $exe -PassThru
+            Start-Sleep 8
+            if ($first.HasExited) { throw "$exe 启动后退出了：$($first.ExitCode)" }
+            $second = Start-Process $exe -PassThru -Wait
+            if ($second.ExitCode -ne 0) { throw "第二个实例没有正常转交：$($second.ExitCode)" }
+            if ($first.HasExited) { throw '第一个实例被第二次启动关掉了' }
+            Stop-Process -Id $first.Id -Force
+            $first.WaitForExit()
+            $log = Join-Path $dataHome 'logs\sdd.log'
+            if ((Test-Path $log) -and (Select-String -Path $log -SimpleMatch 'Traceback')) { Get-Content $log; throw '日志里有未捕获的异常' }
+          }
+          Smoke "$env:APP_DIR\ShuoDeDaoLi.exe" (Join-Path $env:RUNNER_TEMP 'smoke-installed')
+          Smoke "$PWD\portable\OttoAI-$env:V\ShuoDeDaoLi.exe" (Join-Path $env:RUNNER_TEMP 'smoke-portable')
+
+      - name: Uninstall keeps user data
+        shell: pwsh
+        run: |
+          # 默认数据目录里放一个记号：卸载不能删掉用户的画布和截图
+          $data = Join-Path $env:APPDATA 'ShuoDeDaoLi\release-check.txt'
+          New-Item -ItemType Directory -Force (Split-Path $data) | Out-Null
+          Set-Content $data 'keep'
+          $p = Start-Process "$env:APP_DIR\unins000.exe" -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait -PassThru
+          if ($p.ExitCode) { throw "卸载失败：$($p.ExitCode)" }
+          Start-Sleep 3
+          if (Test-Path "$env:APP_DIR\ShuoDeDaoLi.exe") { throw '卸载后程序仍在' }
+          if (-not (Test-Path $data)) { throw '卸载删掉了用户数据' }
+
+  publish:
+    if: needs.build.outputs.signed == 'true'
+    needs: [build, verify]
+    runs-on: ubuntu-latest
+    environment: release
+    steps:
+      - name: Publish the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          latest=true
+          [ "${{ needs.build.outputs.prerelease }}" = "true" ] && latest=false
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --latest=$latest

@@ -4,7 +4,7 @@
 
 读论文时看不懂一个公式，写代码时遇到一段报错，看到视频里一闪而过的变化，都可以在原来的窗口里框出来问。OttoAI 常驻 Windows 托盘。截下来的图跟着鼠标走：放在画布空白处就开一个话题，放在已有回答上就从那里接着问。
 
-[下载 Windows x64 便携版](https://github.com/TeaFishMeow/OttoAI/releases/latest) · [第一次使用](#第一次使用) · [从源码运行](#从源码运行)
+[下载 Windows x64 版](https://github.com/TeaFishMeow/OttoAI/releases/latest) · [第一次使用](#第一次使用) · [升级](#升级) · [从源码运行](#从源码运行)
 
 ![纸色画布中的一次讨论。左边的问题附着 attention 公式，中间分出 softmax 饱和与代码实现两条线，右边是各自的追问。](docs/media/attention-tree.png)
 
@@ -31,17 +31,29 @@
 
 ## 第一次使用
 
-1. 在 [GitHub Releases](https://github.com/TeaFishMeow/OttoAI/releases/latest) 的 **Assets** 下载 `OttoAI-0.7.2-windows-x64.zip`。完整解压后，双击里面的 `ShuoDeDaoLi.exe`。旁边的 `_internal` 文件夹需要一起保留。
+v0.7.2 提供便携 ZIP，升级需手动下载。以下安装器和托盘更新从 v0.8.0 开始提供。
+
+1. 在 [GitHub Releases](https://github.com/TeaFishMeow/OttoAI/releases/latest) 的 **Assets** 下载安装包 `OttoAI-<版本>-windows-x64-setup.exe`，双击安装。它装在当前用户目录下，不需要管理员权限，开始菜单里会有「说的道理 OttoAI」。
+   想放在 U 盘或自己指定的目录，就下载便携版 `OttoAI-<版本>-windows-x64.zip`。完整解压后，双击里面的 `ShuoDeDaoLi.exe`。旁边的 `_internal` 文件夹需要一起保留。
 2. 程序启动在系统托盘。按 `Ctrl+Alt+W` 可打开或收起画布。第一次截图可用 `Ctrl+Alt+Q`；常用截图的话，右键托盘图标，勾选「中键模式」。四个全局快捷键都能在设置里换。
 3. 本机已安装并登录 **Claude Code 或 Codex CLI** 时，程序会自动检测，可以沿用该 CLI 的登录状态。也可以在设置中填写 Anthropic 或 OpenAI 兼容服务的地址和密钥。没有可用服务时会进入演示模式，方便先试操作。
 
 普通截图问答通过所选服务处理图片和文字。要使用已有项目的文件上下文，在画布工具栏的终端入口接入交互式 Agent 会话；Windows 的这个功能用 **psmux**。终端里的权限确认仍由你处理。
 
-**升级**：从托盘退出旧版本，把新 ZIP 解压到新目录再启动。两版读取同一份用户数据，升级前可在程序退出后复制数据目录备份。0.7.2 通过 Releases 手动更新。
+## 升级
+
+有稳定新版时，托盘会弹出提示，右键菜单最上面也会出现「升级到 x.y.z」。点一下，程序在后台下载并核对新版。如果 Agent 正在回答、还在等你在终端里确认，或者还有排队没发出的消息，它会等这些结束再升级。不想等就在托盘菜单点「现在就升级」：已经送达的那一轮会在新版启动后接着收回答。升级完成后新版自动启动，画布、截图、划线历史和 Agent 会话绑定都还在。
+
+- **安装版**：静默覆盖安装，位置和开始菜单不变。
+- **便携版**：新版解压到旧目录旁边的 `OttoAI-<版本>` 文件夹，旧目录原样保留，确认没问题后可以自己删掉。开机自启会改为指向新目录。
+
+下载的文件必须和 Release 里 `SHA256SUMS.txt` 的校验值一致，并且由同一签名者签名，否则不会安装。预发布版本不会推送。托盘菜单的「关于」里可以手动检查更新，或关掉自动检查。程序只请求 GitHub 的公开 Release 信息，不上传任何数据。
+
+0.7.2 及更早的版本没有升级功能，需要手动装一次 0.8.0：从托盘退出旧版，运行安装包或解压新的便携版。两版读取同一份用户数据。
 
 ## 数据放在哪里
 
-截图、录屏、问答和划线历史默认保存在 `%APPDATA%\ShuoDeDaoLi\`。托盘菜单可以打开数据目录。使用在线服务时，提问涉及的文字、图片或代表帧会发送给所选服务。通过设置保存的 API Key 保存在本机 `settings.json`；分享问题时请只贴必要的报错片段。
+截图、录屏、问答和划线历史默认保存在 `%APPDATA%\ShuoDeDaoLi\`。托盘菜单可以打开数据目录。安装、升级和卸载都不会改动这个目录；彻底删除请在卸载后手动删掉它。使用在线服务时，提问涉及的文字、图片或代表帧会发送给所选服务。通过设置保存的 API Key 保存在本机 `settings.json`；分享问题时请只贴必要的报错片段。
 
 ## 从源码运行
 
@@ -60,7 +72,9 @@ py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe -m pytest -q tests
 ```
 
-`build_windows.bat` 会运行测试并使用 PyInstaller 打包，输出在 `dist`。UI、终端解析、历史同步和排队测试使用临时数据和测试 Agent。涉及特定终端或平台的用例会按环境跳过。
+`build_windows.bat` 会运行测试、打包便携版，装有 [Inno Setup 6.3+](https://jrsoftware.org/isinfo.php) 时同时生成安装包，产物和校验清单在 `release` 目录。UI、终端解析、历史同步和排队测试使用临时数据和测试 Agent。涉及特定终端或平台的用例会按环境跳过。
+
+正式版本由 GitHub Actions 从版本标签自动构建、签名、自检后发布，流程见 [发布说明](docs/RELEASING.md)。
 
 ## 反馈问题
 
@@ -68,4 +82,6 @@ py -3.12 -m venv .venv
 
 ## 许可证
 
-OttoAI 的项目代码（含 v0.7.2）采用 GNU 通用公共许可证第 3 版（`GPL-3.0-only`）。[许可证全文](LICENSE) · [第三方组件及其许可](THIRD_PARTY.md)
+OttoAI 的项目代码（含 v0.7.2）采用 [GNU 通用公共许可证第 3 版（GPL-3.0-only）](LICENSE)。你可以自由使用、修改和再分发；分发修改版或二进制包时，需要同样以 GPLv3 提供对应源码。每个 Release 都附带该版本的完整源码包。
+
+Windows 安装包和便携包采用的第三方组件及其许可见 [第三方声明](THIRD_PARTY.md)。

@@ -1,3 +1,3 @@
 """说的道理 (ShuoDeDaoLi) — 常驻桌面的截图提问画布 + 困惑划线蒙版。"""
-__version__ = "0.7.2"
+__version__ = "0.8.0"
 APP_NAME = "ShuoDeDaoLi"

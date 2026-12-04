@@ -65,8 +65,14 @@ class App(QObject):
         self.bridge.agents.connect(self._on_agents, Qt.QueuedConnection)
         self.hooks = None
         self.start_hooks()
+        from .update_tray import UpdateController
+        self.updates = UpdateController(self)
+        self.updates.changed.connect(self._refresh_update_actions)
+        self._last_balloon = ""
         self._make_tray()
         self.detect_agents()
+        refresh_autostart()
+        self.updates.start()
 
     # ------------------------------------------------------------ 本机 CLI（免 Key）
     def detect_agents(self):
@@ -232,6 +238,14 @@ class App(QObject):
         self.tray.setToolTip(f"说的道理 {__version__}")
         m = QMenu()
         s = self.settings
+        # 升级：有新版时才出现在最上面
+        self.act_update = m.addAction("", self._on_update_action)
+        f = self.act_update.font()
+        f.setBold(True)
+        self.act_update.setFont(f)
+        self.act_update_now = m.addAction("现在就升级（不再等待）", self.updates.install_now)
+        self.act_update_cancel = m.addAction("取消升级", self.updates.cancel)
+        self.sep_update = m.addSeparator()
         m.addAction(icon("capture", MENU_INK), f"截图提问\t{s.hotkey_capture}", self.start_capture)
         self.act_rec = m.addAction(icon("record", MENU_INK), f"录屏\t{s.hotkey_record}", self.toggle_record)
         m.addAction(icon("card", MENU_INK), f"打开画布\t{s.hotkey_canvas}", self.canvas.show_canvas)
@@ -248,20 +262,85 @@ class App(QObject):
             m.addAction(self.act_auto)
         m.addAction(icon("settings", MENU_INK), "设置…", self.open_settings)
         m.addAction(icon("image", MENU_INK), "打开数据目录", lambda: open_path(self.store.data_dir))
+        about = m.addMenu(f"关于 {__version__}")
+        about.addAction("检查更新", lambda: self.updates.check(True))
+        self.act_update_auto = QAction("自动检查更新", about, checkable=True,
+                                       checked=bool(getattr(s, "update_check", True)))
+        self.act_update_auto.toggled.connect(self.updates.set_auto)
+        about.addAction(self.act_update_auto)
+        about.addSeparator()
+        about.addAction("项目主页与源码", lambda: open_url(f"https://github.com/{updater_repo()}"))
+        about.addAction("许可证（GPLv3）与第三方声明", self.open_licenses)
         m.addSeparator()
         m.addAction(icon("close", MENU_INK), "退出", self.quit)
         self.tray_menu = m
         self.tray.setContextMenu(m)
         self.tray.activated.connect(lambda r: self.canvas.toggle() if r == QSystemTrayIcon.Trigger else None)
+        self.tray.messageClicked.connect(self._on_balloon_clicked)
+        self._refresh_update_actions()
         self.tray.show()
         if first:
-            self.notify("说的道理", "已在托盘运行")
+            if "--updated" in sys.argv:
+                self.notify("说的道理", f"已升级到 {__version__}，画布和会话都在。")
+            else:
+                self.notify("说的道理", "已在托盘运行")
 
-    def notify(self, title, msg):
+    def notify(self, title, msg, kind=""):
+        self._last_balloon = kind
         if QSystemTrayIcon.isSystemTrayAvailable() and self.tray.isVisible():
-            self.tray.showMessage(title, msg, app_icon(), 4000)
+            self.tray.showMessage(title, msg, app_icon(), 6000 if kind else 4000)
         else:
             print(f"[{title}] {msg}")
+
+    # ------------------------------------------------------------ 升级
+    def _on_balloon_clicked(self):
+        if self._last_balloon == "update":
+            self.updates.upgrade()
+
+    def _on_update_action(self):
+        u = self.updates
+        if u.state in ("available", "failed"):
+            u.upgrade()
+
+    def _refresh_update_actions(self):
+        if not hasattr(self, "act_update"):
+            return
+        u = self.updates
+        text = u.menu_text()
+        self.act_update.setText(text)
+        self.act_update.setVisible(bool(text))
+        self.act_update.setEnabled(u.state in ("available", "failed"))
+        self.act_update_now.setVisible(u.state == "waiting")
+        self.act_update_cancel.setVisible(u.state in ("downloading", "waiting"))
+        self.sep_update.setVisible(bool(text))
+        if u.state in ("downloading", "waiting", "installing"):
+            self.tray.setToolTip(f"说的道理 {__version__} · {text}")
+        else:
+            self.tray.setToolTip(f"说的道理 {__version__}")
+
+    def quit_for_update(self, prepared):
+        """保存一切，启动安装包 / 新便携版（它们会等本进程退出），然后退出。"""
+        from . import updater
+        self.store.save()
+        save_settings(self.settings)
+        try:
+            updater.launch(prepared, os.getpid())
+        except OSError as e:
+            self.updates.state, self.updates.detail = "failed", f"无法启动新版：{e}"
+            self.updates.changed.emit()
+            self.notify("升级没有完成", f"无法启动新版：{e}")
+            return
+        self.quit()
+
+    def open_licenses(self):
+        base = os.path.dirname(sys.executable) if getattr(sys, "frozen", False) else \
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        for name in ("licenses", "LICENSE"):
+            p = os.path.join(base, name)
+            if os.path.exists(p):
+                open_path(p)
+                return
+        open_url(f"https://github.com/{updater_repo()}/blob/main/LICENSE")
 
     def open_settings(self):
         d = SettingsDialog(self.settings)
@@ -342,6 +421,47 @@ def set_autostart(on):
                 pass
 
 
+def refresh_autostart():
+    """开机自启指向的是另一个目录里的程序（便携版搬到了新目录、改用安装版）时，改成指向现在这个。
+    只在打包版、默认数据目录下做：源码运行和测试实例不碰使用者的自启项。"""
+    if not IS_WIN or not getattr(sys, "frozen", False) or os.environ.get("SDD_HOME"):
+        return
+    try:
+        import winreg
+        with _run_key() as k:
+            cur, _t = winreg.QueryValueEx(k, APP_NAME)
+            if cur != _launch_cmd():
+                winreg.SetValueEx(k, APP_NAME, 0, winreg.REG_SZ, _launch_cmd())
+    except OSError:
+        pass
+
+
+def updater_repo():
+    from .updater import REPO
+    return REPO
+
+
+def open_url(url):
+    from PySide6.QtCore import QUrl
+    from PySide6.QtGui import QDesktopServices
+    QDesktopServices.openUrl(QUrl(url))
+
+
+_RUNNING_MUTEX = None
+
+
+def hold_running_mutex():
+    """安装程序用这个命名互斥量判断"说的道理"是否还在运行（覆盖安装前要等它退出）。"""
+    global _RUNNING_MUTEX
+    if IS_WIN and _RUNNING_MUTEX is None:
+        import ctypes
+        from ctypes import wintypes
+        create = ctypes.WinDLL("kernel32").CreateMutexW
+        create.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
+        create.restype = wintypes.HANDLE
+        _RUNNING_MUTEX = create(None, False, "ShuoDeDaoLi-Running")
+
+
 def open_path(p):
     if IS_WIN:
         os.startfile(p)  # noqa
@@ -377,6 +497,16 @@ def main():
         which = sys.argv[i + 1] if len(sys.argv) > i + 1 and sys.argv[i + 1] in ("claude", "codex", "both") else "both"
         return cli_run(which)
 
+    # 升级后启动的新便携版：先等旧版完全退出（否则会被单实例逻辑转交给旧版）
+    for a in sys.argv:
+        if a.startswith("--wait-pid="):
+            from .updater import wait_for_pid
+            try:
+                if not wait_for_pid(int(a.split("=", 1)[1])):
+                    return 1
+            except ValueError:
+                pass
+
     # 单实例（每个数据目录一个）：再次启动 = 打开画布
     from .config import instance_name
     name = instance_name()
@@ -392,6 +522,8 @@ def main():
     QLocalServer.removeServer(name)
     server = QLocalServer()
     server.listen(name)
+    if not os.environ.get("SDD_HOME"):
+        hold_running_mutex()
 
     app = App(qapp)
 

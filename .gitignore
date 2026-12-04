@@ -1,6 +1,9 @@
 .venv/
 build/
 dist/
+release/
+stage/
+release-notes.md
 __pycache__/
 *.pyc
 .pytest_cache/

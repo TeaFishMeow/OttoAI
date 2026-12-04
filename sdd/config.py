@@ -75,6 +75,8 @@ class Settings:
     mux_path: str = ""                      # tmux / psmux 可执行文件；空 = 自动查找
     agent_workdir: str = ""                 # 新建 Agent 会话的默认工作目录；空 = 用户主目录
     agent_wait_max: int = 0                 # 等 Agent 一轮回答最多多少秒；0 = 一直等（可随时停止等待）
+    # 0.8.0
+    update_check: bool = True               # 启动后和每 12 小时检查一次稳定新版（只提示，点了才升级）
 
     @property
     def effective_provider(self) -> str:
