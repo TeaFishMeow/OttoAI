@@ -1,11 +1,19 @@
 ﻿<p align="center">
-  <a href="docs/media/first-look.gif"><img src="docs/media/first-look.gif" alt="把 softmax 权重柱状图的截图拖到「softmax 饱和时会怎样」这条回答上，出现「从这里分叉」，松手后生成带图的追问草稿。" width="100%" /></a>
+  <a href="docs/media/desktop-overlay.mp4">
+    <picture>
+      <source media="(prefers-reduced-motion: reduce)" srcset="docs/media/desktop-overlay.png" />
+      <img src="docs/media/first-look.gif" alt="在 Edge 里读《为什么天空是蓝色的？》。OttoAI 的卡片浮到地平线照片上，拖开卡片露出原图，收起画布后文章仍在原处。" width="100%" />
+    </picture>
+  </a>
+  <br/>
+  <a href="docs/media/desktop-overlay.mp4"><b>▶ 看 12 秒 Windows 桌面实录</b></a>
+  &nbsp;·&nbsp; <a href="docs/media/desktop-overlay.png">看悬浮时的截图</a>
 </p>
 
 <h1 align="center">你的桌面 AI 轮椅，帮你说一切的道理。♿️</h1>
 
 <p align="center">
-  在 Windows 的任意应用里，框住屏幕上看不懂的地方。截图放到哪条回答上，就从那里接着问。
+  在你正在用的 Windows 应用上展开一张半透明画布。框住看不懂的地方，把图放到哪条回答上，就从那里接着问。收起画布，继续读刚才那一行。
 </p>
 
 <p align="center">
@@ -32,14 +40,14 @@
       <br/><sub>截图放在哪条回答上，就从哪分叉。</sub>
     </td>
     <td width="33%" valign="top">
-      <a href="#无限画布乱了按一下就排好"><img src="docs/media/arrange.gif" alt="一键整理" /></a>
-      <br/><b>无限画布</b>
+      <a href="#无限画布乱了按一下就排好"><img src="docs/media/desktop-overlay.png" alt="卡片浮在浏览器的地平线照片上，原文和散射曲线仍可见" /></a>
+      <br/><b>悬浮画布</b>
       <br/><sub>路口是卡片，过道缩成圆点，一键整理。</sub>
     </td>
   </tr>
   <tr>
     <td width="33%" valign="top">
-      <a href="#录屏问从哪一帧开始变的"><img src="docs/media/recording.png" alt="录屏提问" /></a>
+      <a href="#录屏问从哪一帧开始变的"><img src="docs/media/record-region.png" alt="OttoAI 在浏览器上框住正在运动的火星，红框下方显示录制计时" /></a>
       <br/><b>录屏提问</b>
       <br/><sub>动起来的东西录下来，圈出那一帧问。</sub>
     </td>
@@ -71,15 +79,13 @@
   <sub>在 <code>softmax(QKᵀ / √dₖ) V</code> 上圈出根号。下面是真实的预设按钮，预设可以在设置里改。</sub>
 </p>
 
-<p align="center">
-  <a href="docs/media/desktop-overlay.png"><img src="docs/media/desktop-overlay.png" alt="半透明画布盖在《Why is the sky blue?》网页上，原文和散射曲线从下面透出。节点里圈出了 I ∝ λ⁻⁴ 并追问「四次方是怎么来的？」" width="90%" /></a>
-  <br/>
-  <sub>桌面实录：读到 Rayleigh 散射时，框住散射曲线，在公式 <code>I ∝ λ⁻⁴</code> 上圈一笔就问。右上是另一条分支「那为什么夕阳是红的？」</sub>
-</p>
-
 ## 放在哪，就从哪问下去
 
 过了两段，文章给出一张权重几乎全压在同一根柱子上的图。把它放到「softmax 饱和时会怎样？」那条回答上，目标亮起「从这里分叉」。上一问已经解释过饱和，下一问只需写「这张图里的权重已经饱和了吗？」
+
+<p align="center">
+  <a href="docs/media/branch-drop.gif"><img src="docs/media/branch-drop.gif" alt="截图从鼠标落到已有回答，新分支带上了这张图" width="90%" /></a>
+</p>
 
 <table>
   <tr>
@@ -150,6 +156,12 @@
 </details>
 
 ## 录屏，问「从哪一帧开始变的？」
+
+<p align="center">
+  <a href="docs/media/record-to-canvas.mp4"><img src="docs/media/record-region.png" alt="浏览器里的火星正在移动，OttoAI 的录制红框贴在星图四周，计时器在右下方" width="90%" /></a>
+  <br/>
+  <a href="docs/media/record-to-canvas.mp4"><b>▶ 看 21 秒实录</b></a>　录下火星移动的轨迹，结束录制，把这段视频放到已有回答上继续问。
+</p>
 
 截图截不下时间。文章里有一张动图：维度一点点变大，权重慢慢全挤到一根柱子上。想问「从哪一刻开始算饱和」，就录下来。
 
@@ -267,7 +279,7 @@ OttoAI 默认从一段录屏挑出**最多八张代表帧**，优先保留圈画
 
 </details>
 
-<sub>本页使用演示文章、问答和会话记录。图像来自实际应用界面、项目验收录屏和宣传片，代表帧与终端记录摘录另行排版。</sub>
+<sub>首屏实录使用独立的 OttoAI v0.7.2 演示画布，蒙版不透明度为 24%。两条问答已预置，底层是 Edge 打开的示例文章。日落照片来自 NASA / Expedition 23（<a href="https://science.nasa.gov/earth/earth-observatory/sunset-from-the-international-space-station-44267/">ISS023-E-57948</a>）。火星片段取自项目宣传片的原始桌面录屏。其余图解使用演示数据，代表帧与终端摘录另行排版。</sub>
 
 ## 数据与隐私
 
