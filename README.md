@@ -1,12 +1,12 @@
 ﻿<p align="center">
-  <a href="https://cdn.jsdelivr.net/gh/TeaFishMeow/OttoAI@e512f535ee7d81c1d4ea314d1a6c31f00e2597ae/docs/media/desktop-overlay.mp4">
+  <a href="https://cdn.jsdelivr.net/gh/TeaFishMeow/OttoAI@bea167a492594200410d50b406cd85b8b6f6c1ef/docs/media/desktop-overlay.mp4">
     <picture>
       <source media="(prefers-reduced-motion: reduce)" srcset="docs/media/desktop-overlay.png" />
-      <img src="docs/media/first-look.gif" alt="在 Edge 里读《为什么天空是蓝色的？》。OttoAI 的卡片浮到地平线照片上，拖开卡片露出原图，收起画布后文章仍在原处。" width="100%" />
+      <img src="docs/media/first-look.gif" alt="在 Edge 里框住散射曲线，把截图放到空白画布上，输入关于晚霞的问题并点击发送。Claude 的回答逐段出现在原文上方，按 Esc 回到文章。" width="100%" />
     </picture>
   </a>
   <br/>
-  <a href="https://cdn.jsdelivr.net/gh/TeaFishMeow/OttoAI@e512f535ee7d81c1d4ea314d1a6c31f00e2597ae/docs/media/desktop-overlay.mp4"><b>▶ 看 12 秒 Windows 桌面实录</b></a>
+  <a href="https://cdn.jsdelivr.net/gh/TeaFishMeow/OttoAI@bea167a492594200410d50b406cd85b8b6f6c1ef/docs/media/desktop-overlay.mp4"><b>▶ 看 29 秒实录 · 从框图提问到 Claude 回答</b></a>
   &nbsp;·&nbsp; <a href="docs/media/desktop-overlay.png">看悬浮时的截图</a>
 </p>
 
@@ -158,9 +158,9 @@
 ## 录屏，问「从哪一帧开始变的？」
 
 <p align="center">
-  <a href="https://cdn.jsdelivr.net/gh/TeaFishMeow/OttoAI@e512f535ee7d81c1d4ea314d1a6c31f00e2597ae/docs/media/record-to-canvas.mp4"><img src="docs/media/record-region.png" alt="浏览器里的火星正在移动，OttoAI 的录制红框贴在星图四周，计时器在右下方" width="90%" /></a>
+  <a href="https://cdn.jsdelivr.net/gh/TeaFishMeow/OttoAI@bea167a492594200410d50b406cd85b8b6f6c1ef/docs/media/record-to-canvas.mp4"><img src="docs/media/record-region.png" alt="浏览器里的火星正在移动，OttoAI 的录制红框贴在星图四周，计时器在右下方" width="90%" /></a>
   <br/>
-  <a href="https://cdn.jsdelivr.net/gh/TeaFishMeow/OttoAI@e512f535ee7d81c1d4ea314d1a6c31f00e2597ae/docs/media/record-to-canvas.mp4"><b>▶ 看 21 秒实录</b></a>　录下火星移动的轨迹，结束录制，把这段视频放到已有回答上继续问。
+  <a href="https://cdn.jsdelivr.net/gh/TeaFishMeow/OttoAI@bea167a492594200410d50b406cd85b8b6f6c1ef/docs/media/record-to-canvas.mp4"><b>▶ 看 37 秒实录</b></a>　框住正在移动的火星，点「完成」，把视频放到空白画布。输入「火星为什么会折返？」并发送，Claude 的解释出现在星图上方。
 </p>
 
 截图截不下时间。文章里有一张动图：维度一点点变大，权重慢慢全挤到一根柱子上。想问「从哪一刻开始算饱和」，就录下来。
@@ -279,7 +279,7 @@ OttoAI 默认从一段录屏挑出**最多八张代表帧**，优先保留圈画
 
 </details>
 
-<sub>首屏实录使用独立的 OttoAI v0.7.2 演示画布，蒙版不透明度为 24%。两条问答已预置，底层是 Edge 打开的示例文章。日落照片来自 NASA / Expedition 23（<a href="https://science.nasa.gov/earth/earth-observatory/sunset-from-the-international-space-station-44267/">ISS023-E-57948</a>）。火星片段取自项目宣传片的原始桌面录屏。其余图解使用演示数据，代表帧与终端摘录另行排版。</sub>
+<sub>两段实录都从独立的空画布开始。在 Windows 上运行 OttoAI v0.7.2，蒙版不透明度为 24%。框选、输入和点击由自动化操作，指针和字幕标示操作位置。本机已登录的 Claude CLI 在点击发送后现场回答，视频保留实际等待时间。日落照片来自 NASA / Expedition 23（<a href="https://science.nasa.gov/earth/earth-observatory/sunset-from-the-international-space-station-44267/">ISS023-E-57948</a>）。火星轨迹使用项目宣传片里的简化轨道模拟。其余图解使用演示数据，代表帧与终端摘录另行排版。</sub>
 
 ## 数据与隐私
 
