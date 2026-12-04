@@ -1,12 +1,12 @@
 ﻿<p align="center">
-  <a href="docs/media/desktop-overlay.mp4">
+  <a href="https://cdn.jsdelivr.net/gh/TeaFishMeow/OttoAI@e512f535ee7d81c1d4ea314d1a6c31f00e2597ae/docs/media/desktop-overlay.mp4">
     <picture>
       <source media="(prefers-reduced-motion: reduce)" srcset="docs/media/desktop-overlay.png" />
       <img src="docs/media/first-look.gif" alt="在 Edge 里读《为什么天空是蓝色的？》。OttoAI 的卡片浮到地平线照片上，拖开卡片露出原图，收起画布后文章仍在原处。" width="100%" />
     </picture>
   </a>
   <br/>
-  <a href="docs/media/desktop-overlay.mp4"><b>▶ 看 12 秒 Windows 桌面实录</b></a>
+  <a href="https://cdn.jsdelivr.net/gh/TeaFishMeow/OttoAI@e512f535ee7d81c1d4ea314d1a6c31f00e2597ae/docs/media/desktop-overlay.mp4"><b>▶ 看 12 秒 Windows 桌面实录</b></a>
   &nbsp;·&nbsp; <a href="docs/media/desktop-overlay.png">看悬浮时的截图</a>
 </p>
 
@@ -158,9 +158,9 @@
 ## 录屏，问「从哪一帧开始变的？」
 
 <p align="center">
-  <a href="docs/media/record-to-canvas.mp4"><img src="docs/media/record-region.png" alt="浏览器里的火星正在移动，OttoAI 的录制红框贴在星图四周，计时器在右下方" width="90%" /></a>
+  <a href="https://cdn.jsdelivr.net/gh/TeaFishMeow/OttoAI@e512f535ee7d81c1d4ea314d1a6c31f00e2597ae/docs/media/record-to-canvas.mp4"><img src="docs/media/record-region.png" alt="浏览器里的火星正在移动，OttoAI 的录制红框贴在星图四周，计时器在右下方" width="90%" /></a>
   <br/>
-  <a href="docs/media/record-to-canvas.mp4"><b>▶ 看 21 秒实录</b></a>　录下火星移动的轨迹，结束录制，把这段视频放到已有回答上继续问。
+  <a href="https://cdn.jsdelivr.net/gh/TeaFishMeow/OttoAI@e512f535ee7d81c1d4ea314d1a6c31f00e2597ae/docs/media/record-to-canvas.mp4"><b>▶ 看 21 秒实录</b></a>　录下火星移动的轨迹，结束录制，把这段视频放到已有回答上继续问。
 </p>
 
 截图截不下时间。文章里有一张动图：维度一点点变大，权重慢慢全挤到一根柱子上。想问「从哪一刻开始算饱和」，就录下来。
