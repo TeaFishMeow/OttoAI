@@ -1,0 +1,173 @@
+"""原生自检（只用合成数据，不联网）。
+源码：  .venv\\Scripts\\python.exe -m sdd --selfcheck
+打包版：ShuoDeDaoLi.exe --selfcheck
+结果同时打印并写入 %APPDATA%\\ShuoDeDaoLi\\selfcheck.txt（打包版无控制台，请看这个文件）。"""
+from __future__ import annotations
+
+import os
+import sys
+import tempfile
+import threading
+import time
+import traceback
+
+from PySide6.QtCore import QRect, Qt, QTimer
+from PySide6.QtGui import QColor, QFont, QGuiApplication, QImage, QPainter
+from PySide6.QtWidgets import QApplication, QWidget
+
+
+def _pump(seconds):
+    end = time.time() + seconds
+    while time.time() < end:
+        QApplication.processEvents()
+        time.sleep(0.01)
+
+
+class _Animated(QWidget):
+    """屏幕上一块不断变化的合成画面（供真实录屏抓取）。"""
+
+    def __init__(self):
+        super().__init__(None, Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
+        self.k = 0
+        self.resize(320, 200)
+        self.t = QTimer(self, interval=40, timeout=self._step)
+        self.t.start()
+
+    def _step(self):
+        self.k += 1
+        self.update()
+
+    def paintEvent(self, e):
+        p = QPainter(self)
+        p.fillRect(self.rect(), QColor.fromHsv((self.k * 9) % 360, 120, 230))
+        p.fillRect(10 + (self.k * 6) % 260, 80, 40, 40, QColor("black"))
+        f = QFont()
+        f.setPixelSize(22)
+        p.setFont(f)
+        p.drawText(12, 34, f"selfcheck frame {self.k}")
+
+
+def run(out_path: str = "") -> int:
+    lines = []
+    fails = []
+
+    def log(*a):
+        s = " ".join(str(x) for x in a)
+        print(s, flush=True)
+        lines.append(s)
+
+    def check(name, ok, detail=""):
+        log(("[OK]   " if ok else "[FAIL] ") + name + (f" — {detail}" if detail else ""))
+        if not ok:
+            fails.append(name)
+
+    app = QApplication.instance() or QApplication(sys.argv)
+    from . import __version__, ocr
+    from .qtutil import image_png
+    from .winhooks import IS_WIN, HookThread, exclude_from_capture
+
+    log(f"ShuoDeDaoLi {__version__} selfcheck · python {sys.version.split()[0]} · {sys.platform} · "
+        f"frozen={getattr(sys, 'frozen', False)} · ptr={8 if sys.maxsize > 2**32 else 4}B")
+    for s in QGuiApplication.screens():
+        log("screen", s.name(), s.geometry().getRect(), "dpr", s.devicePixelRatio())
+
+    # 1) OCR
+    try:
+        log("ocr backend:", ocr.backend())
+        img = QImage(900, 160, QImage.Format_ARGB32)
+        img.fill(QColor("white"))
+        p = QPainter(img)
+        f = QFont("Segoe UI")
+        f.setPixelSize(28)
+        p.setFont(f)
+        p.setPen(QColor("black"))
+        p.drawText(20, 50, "Synthetic idempotent backpressure test")
+        p.end()
+        res = ocr.recognize(image_png(img), "")
+        words = [w["text"] for ln in (res or []) for w in ln]
+        log("  ocr words:", words)
+        check("OCR 识别合成英文", ocr.backend() == "none" or "idempotent" in words,
+              "无 OCR 引擎，将退化为模型给框" if ocr.backend() == "none" else "")
+    except Exception:
+        check("OCR", False, traceback.format_exc(limit=2))
+
+    # 2) 快捷键 + 中键钩子（只在需要时安装）
+    if IS_WIN:
+        try:
+            got = []
+            h = HookThread({"probe": "Ctrl+Shift+Alt+F24"}, got.append, lambda *a: None, middle_drag=False)
+            h.start()
+            check("注册测试快捷键", not h.failed, "; ".join(h.failed))
+            check("中键模式关闭时不安装鼠标钩子", h.hook_installed is False)
+            from .winhooks import win32_libs
+            u, _k = win32_libs()
+            u.PostThreadMessageW(h._tid, 0x0312, 1, 0)  # 模拟 WM_HOTKEY
+            t0 = time.time()
+            while not got and time.time() - t0 < 2:
+                time.sleep(0.02)
+            check("WM_HOTKEY 回调", got == ["probe"])
+            h.stop()
+            h2 = HookThread({}, lambda n: None, lambda *a: None, middle_drag=True)
+            h2.start()
+            check("安装中键低级鼠标钩子 (x64 句柄)", h2.hook_installed, "; ".join(h2.failed))
+            h2.stop()
+        except Exception:
+            check("快捷键/钩子", False, traceback.format_exc(limit=3))
+
+    # 3) 截图排除 + 真实录屏
+    anim = _Animated()
+    scr = QGuiApplication.primaryScreen()
+    g = scr.geometry()
+    anim.move(g.x() + 80, g.y() + 120)
+    anim.show()
+    _pump(0.4)
+    try:
+        w = QWidget()
+        w.resize(50, 50)
+        w.show()
+        _pump(0.1)
+        ex = exclude_from_capture(w.winId())
+        check("SetWindowDisplayAffinity(排除截图)", ex or not IS_WIN, "" if IS_WIN else "非 Windows 跳过")
+        w.close()
+    except Exception:
+        check("排除截图", False, traceback.format_exc(limit=2))
+
+    try:
+        from .recorder import Recorder
+        from .store import Store
+        from .video import AviReader
+        tmp = tempfile.mkdtemp(prefix="sdd-selfcheck-")
+        st = Store(tmp)
+        region = QRect(anim.geometry())
+        rec = Recorder(st, scr, region, fps=10, max_seconds=30, hotkey="", show_chrome=True)
+        done = []
+        rec.finished.connect(done.append)
+        rec.start()
+        _pump(2.0)
+        rec.stop()
+        check("录屏完成", bool(done), rec.error or rec.state)
+        if done:
+            cap = st.captures[done[0]]
+            rd = AviReader(st.video_path(cap.id))
+            log(f"  avi: {st.video_path(cap.id)}  frames={len(rd)}  fps={rd.fps:.2f}  "
+                f"size={rd.w}x{rd.h}  dur={cap.duration:.2f}s  bytes={os.path.getsize(st.video_path(cap.id))}")
+            check("录到多帧", len(rd) >= 8, f"{len(rd)} 帧")
+            moving = sum(1 for d in cap.frame_diff[1:] if d > 0.5)
+            check("画面变化被录下", moving >= len(rd) // 3, f"{moving}/{len(rd) - 1} 帧有变化")
+            first = QImage.fromData(rd.frame(0), "JPG")
+            edge_red = sum(1 for x in range(0, first.width(), 4)
+                           if (lambda c: c.red() > 220 and c.green() < 80 and c.blue() < 80)(first.pixelColor(x, 0)))
+            check("红框/控制条没有被录进去", edge_red < first.width() // 16, f"顶边红像素 {edge_red}")
+            log("  请用 系统媒体播放器 打开上面的 .avi 确认可以播放")
+    except Exception:
+        check("录屏", False, traceback.format_exc(limit=3))
+    anim.close()
+
+    log("RESULT:", "ALL OK" if not fails else "FAILED: " + ", ".join(fails))
+    if not out_path:
+        from .config import data_dir
+        out_path = os.path.join(data_dir(), "selfcheck.txt")
+    with open(out_path, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+    print("report:", out_path)
+    return 0 if not fails else 1

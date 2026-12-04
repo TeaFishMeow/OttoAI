@@ -1,0 +1,18 @@
+{
+  "codex": {
+    "qualifiedExact": true,
+    "listed": 1,
+    "state": "draft",
+    "draft": "Ask Codex to do anything",
+    "answers": [
+      "已记住\n\nWorked for 5s • 23:44"
+    ]
+  },
+  "claude": {
+    "qualifiedExact": true,
+    "listed": 1,
+    "state": "draft",
+    "draft": "Try \"write a test for <filepath>\"",
+    "answers": []
+  }
+}

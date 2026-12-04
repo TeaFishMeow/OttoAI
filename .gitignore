@@ -1,0 +1,21 @@
+.venv/
+build/
+dist/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Local profiles, credentials, test output and release binaries
+.env
+.env.*
+settings.json
+store*.json
+captures/
+agent_files/
+logs/
+tests/artifacts/
+tests/_*.png
+*.log
+*.zip
+*.exe
+*.mp4

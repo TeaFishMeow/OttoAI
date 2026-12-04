@@ -1,0 +1,2 @@
+# Preserve the terminal byte streams consumed by the history parser tests.
+*.ansi -text

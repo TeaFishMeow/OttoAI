@@ -1,0 +1,18 @@
+{
+  "codex": {
+    "typed": "Ask Codex to do anything",
+    "classified": "idle",
+    "parsed": "",
+    "cursor": "26,26",
+    "after": "idle",
+    "idleCursor": "2,26"
+  },
+  "claude": {
+    "typed": "Try \"write a test for <filepath>\"",
+    "classified": "idle",
+    "parsed": "",
+    "cursor": "35,27",
+    "after": "idle",
+    "idleCursor": "2,27"
+  }
+}
