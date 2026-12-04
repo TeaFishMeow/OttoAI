@@ -148,6 +148,7 @@ class UpdateController(QObject):
         if self.state == "downloading":
             return
         if b:
+            self._waiting_since = time.time()
             text = "；".join(b)
             if text != self.detail:
                 first = not self.detail or self.detail.startswith("正在")
@@ -156,6 +157,15 @@ class UpdateController(QObject):
                 if first:
                     self.app.notify(f"{self.release.version} 已下载",
                                     f"等{text.split('（')[0]}后自动升级。托盘菜单里可以现在就升级或取消。")
+            return
+        # A user can start a turn directly in the terminal while the canvas is hidden.
+        # Wait for an observation made after the download before handing off the app.
+        stale = [sid for sid, session in self.app.store.sessions.items() if session.checked < self._waiting_since]
+        if stale:
+            for sid in stale:
+                self.app.sessions.check(sid)
+            self.detail = "正在核对终端会话"
+            self.changed.emit()
             return
         self.install_now()
 

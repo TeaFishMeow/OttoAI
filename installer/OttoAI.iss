@@ -1,4 +1,4 @@
-﻿﻿; 说的道理 OttoAI — Windows 安装包（Inno Setup 6.3+）
+﻿; 说的道理 OttoAI — Windows 安装包（Inno Setup 6.3+）
 ; 按当前用户安装到 %LOCALAPPDATA%\Programs\OttoAI，不需要管理员权限。
 ; 用户数据在 %APPDATA%\ShuoDeDaoLi，安装、升级、卸载都不会碰它。
 ; 本文件以 UTF-8 BOM 保存（Inno Setup 依靠 BOM 识别中文）。

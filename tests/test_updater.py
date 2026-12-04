@@ -22,6 +22,31 @@ def test_version_order():
     assert not updater.is_newer("nightly", "0.8.0")
 
 
+def test_update_rechecks_idle_terminal_before_handoff(tmp_path, qapp):
+    from types import SimpleNamespace
+    import time
+    from sdd.update_tray import UpdateController
+
+    store, ses, _ = _store_with_session(tmp_path)
+    checked, launched = [], []
+    app = SimpleNamespace(store=store, sessions=SimpleNamespace(active=False, check=checked.append),
+                          recorder=None, quit_for_update=launched.append, notify=lambda *args: None)
+    controller = UpdateController(app, kind="installer")
+    controller.release = updater.parse_release(_release())
+    controller.prepared = updater.Prepared("installer", "0.9.0", "setup.exe")
+    controller.state = "waiting"
+    controller._waiting_since = time.time()
+    controller._tick()
+    assert checked == [ses.id] and not launched
+    ses.checked, ses.state = time.time(), "busy"
+    app.sessions.check_all = lambda: None
+    controller._tick()
+    assert not launched
+    ses.checked, ses.state = time.time(), "idle"
+    controller._tick()
+    assert launched == [controller.prepared]
+
+
 def _release(**kw):
     d = {"tag_name": "v0.9.0", "html_url": "https://example.invalid/r", "draft": False, "prerelease": False,
          "assets": [{"name": "OttoAI-0.9.0-windows-x64-setup.exe", "browser_download_url": "u1", "size": 3},

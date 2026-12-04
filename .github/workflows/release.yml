@@ -123,7 +123,10 @@ jobs:
           $v = '${{ steps.tag.outputs.version }}'
           New-Item -ItemType Directory -Force release, stage | Out-Null
           Copy-Item -Recurse dist\ShuoDeDaoLi "stage\OttoAI-$v"
-          7z a -tzip -mx=7 "release\OttoAI-$v-windows-x64.zip" ".\stage\OttoAI-$v" | Out-Null
+          Push-Location stage
+          try {
+            7z a -tzip -mx=7 "..\release\OttoAI-$v-windows-x64.zip" "OttoAI-$v" | Out-Null
+          } finally { Pop-Location }
           if ($LASTEXITCODE) { throw '7z 失败' }
           7z a -tzip "release\OttoAI-$v-licenses.zip" .\dist\ShuoDeDaoLi\licenses .\dist\ShuoDeDaoLi\LICENSE.txt .\dist\ShuoDeDaoLi\THIRD_PARTY.md | Out-Null
           git archive --format=tar.gz --prefix="OttoAI-$v/" -o "release/OttoAI-$v-source.tar.gz" HEAD
@@ -147,6 +150,11 @@ jobs:
       - name: Notes and checksums
         run: |
           python tools/release.py notes "$env:TAG" release-notes.md
+          if ($LASTEXITCODE) { throw 'Release notes failed' }
+          if ('${{ steps.cert.outputs.signed }}' -ne 'true') {
+            $notes = Get-Content -Raw release-notes.md
+            Set-Content -Encoding utf8 release-notes.md ("**未签名安装演练，仅供测试。**`n`n" + $notes)
+          }
           python tools/release.py sums release
 
       - name: Remove signing certificate

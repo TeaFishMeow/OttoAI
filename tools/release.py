@@ -192,6 +192,14 @@ def qt_sources(outdir: str) -> int:
         _fetch([f"https://download.qt.io/official_releases/qt/{mm}/{qv}/submodules/{name}",
                 f"https://download.qt.io/archive/qt/{mm}/{qv}/submodules/{name}"],
                os.path.join(outdir, name))
+    notices = os.path.join(ROOT, "installer", "qt-6.12.0-notices.tar.gz")
+    with tarfile.open(notices) as bundle:
+        checks = bundle.extractfile("Qt-source-SHA256SUMS.txt").read().decode("ascii").splitlines()
+    for line in checks:
+        digest, name = line.split()
+        with open(os.path.join(outdir, name), "rb") as source:
+            if hashlib.file_digest(source, "sha256").hexdigest() != digest:
+                raise ValueError(f"Qt source archive did not match the pinned distribution: {name}")
     return 0
 
 
