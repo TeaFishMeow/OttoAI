@@ -68,4 +68,4 @@ py -3.12 -m venv .venv
 
 ## 许可证
 
-OttoAI 自身代码的许可证待作者选定。Windows 便携包采用的第三方组件及其许可见 [第三方声明](THIRD_PARTY.md)。
+OttoAI 的项目代码（含 v0.7.2）采用 GNU 通用公共许可证第 3 版（`GPL-3.0-only`）。[许可证全文](LICENSE) · [第三方组件及其许可](THIRD_PARTY.md)
