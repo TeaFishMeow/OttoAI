@@ -70,6 +70,26 @@ def test_parse_sums():
     assert updater.parse_sums(f"{h}  x.zip\n{'B' * 64} *y.exe\nbad line\n") == {"x.zip": h, "y.exe": "b" * 64}
 
 
+def test_api_quota_falls_back_to_stable_tag_and_manifest(monkeypatch):
+    from io import BytesIO
+    from urllib.error import HTTPError
+    name = "OttoAI-0.9.0-windows-x64.zip"
+
+    def urlopen(request, timeout):
+        if request.full_url == updater.LATEST_API:
+            raise HTTPError(request.full_url, 403, "rate limit exceeded", {}, None)
+        if request.full_url.endswith("/latest"):
+            page = BytesIO()
+            page.geturl = lambda: updater.RELEASES_URL + "/tag/v0.9.0"
+            return page
+        assert request.full_url == updater.RELEASES_URL + "/download/v0.9.0/SHA256SUMS.txt"
+        return BytesIO(f"{'a' * 64}  {name}\n".encode())
+
+    monkeypatch.setattr(updater.urllib.request, "urlopen", urlopen)
+    r = updater.fetch_latest()
+    assert r.version == "0.9.0" and r.portable().name == name and r.installer() is None
+
+
 def test_install_kind(tmp_path):
     exe = tmp_path / "ShuoDeDaoLi.exe"
     exe.write_bytes(b"")

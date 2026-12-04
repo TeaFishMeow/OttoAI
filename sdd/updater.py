@@ -108,6 +108,29 @@ def _request(url: str, accept: str = "application/octet-stream"):
     return urllib.request.Request(url, headers={"Accept": accept, "User-Agent": f"OttoAI-updater/{__version__}"})
 
 
+def _latest_from_release_page(timeout):
+    # Shared networks can exhaust GitHub's unauthenticated API quota. The public
+    # latest link still resolves to the stable tag, and the manifest names its assets.
+    with urllib.request.urlopen(_request(RELEASES_URL + "/latest", "text/html"), timeout=timeout) as page:
+        dest = page.geturl()
+    prefix = RELEASES_URL + "/tag/"
+    if not dest.startswith(prefix):
+        raise UpdateError("无法确认 GitHub 稳定版标签")
+    tag = dest[len(prefix):]
+    release = parse_release({"tag_name": tag, "html_url": dest})
+    if release is None:
+        raise UpdateError("稳定版标签无法识别")
+    if is_newer(tag):
+        base = f"{RELEASES_URL}/download/{tag}/"
+        with urllib.request.urlopen(_request(base + SUMS_NAME), timeout=timeout) as response:
+            names = parse_sums(response.read(65536).decode("utf-8"))
+        for name in (SUMS_NAME, f"OttoAI-{release.version}-windows-x64.zip",
+                     f"OttoAI-{release.version}-windows-x64-setup.exe"):
+            if name == SUMS_NAME or name in names:
+                release.assets[name] = Asset(name, base + name)
+    return release
+
+
 def fetch_latest(url: str = LATEST_API, timeout: float = 15) -> Optional[Release]:
     """最新的稳定版；没有发布过（404）返回 None。网络错误抛出。"""
     if not getattr(sys, "frozen", False):
@@ -118,6 +141,11 @@ def fetch_latest(url: str = LATEST_API, timeout: float = 15) -> Optional[Release
     except urllib.error.HTTPError as e:
         if e.code == 404:
             return None
+        if url == LATEST_API and e.code in (403, 429):
+            try:
+                return _latest_from_release_page(timeout)
+            except (OSError, ValueError) as fallback_error:
+                raise UpdateError(f"检查 GitHub 稳定版失败：{fallback_error}") from None
         raise UpdateError(f"检查更新失败：HTTP {e.code}") from None
     except (OSError, ValueError) as e:
         raise UpdateError(f"检查更新失败：{e}") from None
