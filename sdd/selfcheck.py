@@ -47,6 +47,50 @@ class _Animated(QWidget):
         p.drawText(12, 34, f"selfcheck frame {self.k}")
 
 
+def check_package() -> int:
+    """Exercise the installed Qt plugins, actual canvas and persistence on a headless build worker."""
+    from pathlib import Path
+    from . import __version__
+    from .canvas import CanvasOverlay
+    from .config import Settings, data_dir
+    from .qtutil import image_png
+    from .store import DONE, Store
+
+    report = Path(data_dir()) / "package-check.txt"
+    with report.open("w", encoding="utf-8", buffering=1) as log:
+        print(f"OttoAI {__version__} package-check", file=log)
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                store = Store(tmp)
+                img = QImage(180, 90, QImage.Format_RGB32)
+                img.fill(QColor("#417771"))
+                cap = store.add_capture_png(image_png(img), img.width(), img.height())
+                node = store.add_node(None, "Package check", [cap.id], DONE, 0, 0, answer="Verified")
+                store.save()
+                restored = Store(tmp)
+                assert restored.nodes[node.id].attachments[0].capture_id == cap.id
+                assert QImage(str(Path(tmp) / cap.file)).size() == img.size()
+                print("Persistence and PNG decoding passed", file=log)
+                canvas = CanvasOverlay(restored, Settings(provider="mock"), lambda: None)
+                canvas.resize(960, 600)
+                canvas.sync()
+                canvas.show()
+                canvas.center_on(node.id)
+                QApplication.processEvents()
+                frame = canvas.grab().toImage()
+                assert node.id in canvas.items and frame.width() >= 960 and frame.height() >= 600
+                colors = {frame.pixel(x, y) for y in range(0, frame.height(), 8)
+                          for x in range(0, frame.width(), 8)}
+                assert len(colors) > 12, "Canvas rendered a blank frame"
+                canvas.hide()
+                print("Canvas rendering passed", file=log)
+        except Exception:
+            traceback.print_exc(file=log)
+            return 1
+        print("RESULT: ALL OK", file=log)
+    return 0
+
+
 def run(out_path: str = "") -> int:
     lines = []
     fails = []

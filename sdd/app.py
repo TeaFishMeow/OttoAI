@@ -488,6 +488,9 @@ def main():
         i = sys.argv.index("--btw-check")
         arg = sys.argv[i + 1] if len(sys.argv) > i + 1 and not sys.argv[i + 1].startswith("--") else ""
         return btw_run(arg, ask="--no-ask" not in sys.argv)
+    if "--package-check" in sys.argv:
+        from .selfcheck import check_package
+        return check_package()
     if "--selfcheck" in sys.argv:
         from .selfcheck import run
         return run()

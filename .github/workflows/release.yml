@@ -265,20 +265,21 @@ jobs:
           if ($pv -ne $env:V) { throw "安装后的版本是 $pv，应为 $env:V" }
           "APP_DIR=$dir" >> $env:GITHUB_ENV
 
-      - name: Self-check of the installed app
+      - name: Check installed Qt rendering and persisted data
         shell: pwsh
+        env:
+          QT_QPA_PLATFORM: offscreen
         run: |
           $env:SDD_HOME = Join-Path $env:RUNNER_TEMP 'selfcheck-home'
-          $p = Start-Process "$env:APP_DIR\ShuoDeDaoLi.exe" -ArgumentList '--selfcheck' -Wait -PassThru
-          $report = Join-Path $env:SDD_HOME 'selfcheck.txt'
-          if (-not (Test-Path $report)) { throw '自检没有生成报告' }
-          Get-Content $report
-          if (-not (Select-String -Path $report -SimpleMatch "ShuoDeDaoLi $env:V selfcheck")) { throw '自检报告里的版本不对' }
-          if (-not (Select-String -Path $report -SimpleMatch 'RESULT: ALL OK')) {
-            throw '打包版自检失败'
-          }
+          $p = Start-Process "$env:APP_DIR\ShuoDeDaoLi.exe" -ArgumentList '--package-check' -PassThru
+          if (-not $p.WaitForExit(90000)) { throw 'Installed GUI check timed out' }
+          $report = Get-Content (Join-Path $env:SDD_HOME 'package-check.txt') -Raw
+          Write-Host $report
+          if ($p.ExitCode -ne 0 -or -not $report.Contains("OttoAI $env:V package-check") -or $report -notmatch 'RESULT: ALL OK') { throw 'Installed GUI check failed' }
 
       - name: Launch and single instance
+        env:
+          QT_QPA_PLATFORM: offscreen
         shell: pwsh
         run: |
           function Smoke($exe, $dataHome) {
@@ -286,7 +287,8 @@ jobs:
             $first = Start-Process $exe -PassThru
             Start-Sleep 8
             if ($first.HasExited) { throw "$exe 启动后退出了：$($first.ExitCode)" }
-            $second = Start-Process $exe -PassThru -Wait
+            $second = Start-Process $exe -PassThru
+            if (-not $second.WaitForExit(45000)) { throw "Single-instance handoff timed out" }
             if ($second.ExitCode -ne 0) { throw "第二个实例没有正常转交：$($second.ExitCode)" }
             if ($first.HasExited) { throw '第一个实例被第二次启动关掉了' }
             Stop-Process -Id $first.Id -Force

@@ -44,3 +44,5 @@
 ## 本机构建
 
 `build_windows.bat` 做同样的打包（不签名、不上传），产物在 `release\`。需要 [Inno Setup 6.3+](https://jrsoftware.org/isinfo.php) 才会生成安装包；把非官方的 `ChineseSimplified.isl` 放进 Inno Setup 的 `Languages` 目录，安装界面就是中文。
+
+托管 Windows 机器从草稿下载安装包并用 `--package-check` 验证打包的 Qt 画布、PNG 和存档，同时检查两个发行形态的启动与单实例转交。真实桌面的 OCR、热键与录屏使用 `ShuoDeDaoLi.exe --selfcheck` 验证。

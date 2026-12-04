@@ -51,6 +51,8 @@ jobs:
         shell: pwsh
         run: |
           $env:SDD_HOME = Join-Path $env:RUNNER_TEMP 'selfcheck-home'
-          Remove-Item Env:QT_QPA_PLATFORM
-          Start-Process dist\ShuoDeDaoLi\ShuoDeDaoLi.exe -ArgumentList '--selfcheck' -Wait
-          Get-Content (Join-Path $env:SDD_HOME 'selfcheck.txt')
+          $p = Start-Process dist\ShuoDeDaoLi\ShuoDeDaoLi.exe -ArgumentList '--package-check' -PassThru
+          if (-not $p.WaitForExit(90000)) { throw 'Packaged GUI check timed out' }
+          $report = Get-Content (Join-Path $env:SDD_HOME 'package-check.txt') -Raw
+          Write-Host $report
+          if ($p.ExitCode -ne 0 -or $report -notmatch 'RESULT: ALL OK') { throw 'Packaged GUI check failed' }
