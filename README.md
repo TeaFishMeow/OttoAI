@@ -1,59 +1,280 @@
-﻿# 说的道理 OttoAI ♿️
+﻿<p align="center">
+  <a href="docs/media/first-look.gif"><img src="docs/media/first-look.gif" alt="把 softmax 权重柱状图的截图拖到「softmax 饱和时会怎样」这条回答上，出现「从这里分叉」，松手后生成带图的追问草稿。" width="100%" /></a>
+</p>
 
-**你的桌面 AI 轮椅，帮你说一切的道理。**
+<h1 align="center">你的桌面 AI 轮椅，帮你说一切的道理。♿️</h1>
 
-读论文时看不懂一个公式，写代码时遇到一段报错，看到视频里一闪而过的变化，都可以在原来的窗口里框出来问。OttoAI 常驻 Windows 托盘。截下来的图跟着鼠标走：放在画布空白处就开一个话题，放在已有回答上就从那里接着问。
+<p align="center">
+  在 Windows 的任意应用里，框住屏幕上看不懂的地方。截图放到哪条回答上，就从那里接着问。
+</p>
 
-[下载 Windows x64 版](https://github.com/TeaFishMeow/OttoAI/releases/latest) · [第一次使用](#第一次使用) · [升级](#升级) · [从源码运行](#从源码运行)
+<p align="center">
+  <a href="https://github.com/TeaFishMeow/OttoAI/releases/download/v0.7.2/OttoAI-0.7.2-windows-x64.zip"><b>↓ 下载 Windows x64 便携版 · v0.7.2</b></a>
+  &nbsp;·&nbsp; <a href="#一分钟上手">一分钟上手</a>
+  &nbsp;·&nbsp; <a href="#功能速览">功能速览</a>
+  &nbsp;·&nbsp; <a href="#从源码运行">从源码运行</a>
+</p>
 
-![纸色画布中的一次讨论。左边的问题附着 attention 公式，中间分出 softmax 饱和与代码实现两条线，右边是各自的追问。](docs/media/attention-tree.png)
+---
 
-## 从一个根号问下去
+## 功能速览
 
-论文里写着 `softmax(QKᵀ / √dₖ)`。你想问的只有那个根号。用浏览器聊天时，得截公式、切窗口、粘贴，再解释自己指的是哪一部分。用 OttoAI，在托盘开启**中键模式**，按住中键框出公式，放到画布上，圈住 `√dₖ`，点「解释一下这是什么」。原文就在半透明画布下面。
+<table>
+  <tr>
+    <td width="33%" valign="top">
+      <a href="#截图圈一笔就是问题"><img src="docs/media/capture-mark.png" alt="截图提问" /></a>
+      <br/><b>截图提问</b>
+      <br/><sub>中键框住，放下，圈一笔，点预设。</sub>
+    </td>
+    <td width="33%" valign="top">
+      <a href="#放在哪就从哪问下去"><img src="docs/media/branch.png" alt="树形分支" /></a>
+      <br/><b>树形分支</b>
+      <br/><sub>截图放在哪条回答上，就从哪分叉。</sub>
+    </td>
+    <td width="33%" valign="top">
+      <a href="#无限画布乱了按一下就排好"><img src="docs/media/arrange.gif" alt="一键整理" /></a>
+      <br/><b>无限画布</b>
+      <br/><sub>路口是卡片，过道缩成圆点，一键整理。</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="33%" valign="top">
+      <a href="#录屏问从哪一帧开始变的"><img src="docs/media/recording.png" alt="录屏提问" /></a>
+      <br/><b>录屏提问</b>
+      <br/><sub>动起来的东西录下来，圈出那一帧问。</sub>
+    </td>
+    <td width="33%" valign="top">
+      <a href="#划线读屏不知道自己哪里不懂"><img src="docs/media/threshold.png" alt="划线读屏" /></a>
+      <br/><b>划线读屏</b>
+      <br/><sub>模型先划出难词，阈值决定划多少。</sub>
+    </td>
+    <td width="33%" valign="top">
+      <a href="#本机-agent边写代码边截图问"><img src="docs/media/agent.png" alt="本机 Agent" /></a>
+      <br/><b>本机 Agent</b>
+      <br/><sub>报错截图丢给 Claude Code / Codex。</sub>
+    </td>
+  </tr>
+</table>
 
-过了两段，文章又说 softmax 会“饱和”。把这一段截图放到刚才的回答上，问「这里的饱和跟那个根号有什么关系？」另一条思路可以直接从根节点分出去，留给「我的代码里 `dₖ` 取多少？」两条线分别保留自己的上下文。
+
+---
+
+## 截图，圈一笔就是问题
+
+从托盘开启**中键模式**，按住中键框出公式。图会跟着鼠标走，点画布空白处就开启一个话题。也可以按 `Ctrl+Alt+Q` 框选。
+
+读到 `softmax(QKᵀ / √dₖ)`，你只想问那个根号。在 `√dₖ` 上圈一笔，点「解释一下这是什么」，模型就能同时看到原式和圈的位置。预设可改，也可以自己打字。
+
+<p align="center">
+  <a href="docs/media/capture-mark.png"><img src="docs/media/capture-mark.png" alt="公式截图上用红线圈出了 √dₖ，下面是五个预设按钮" width="80%" /></a>
+  <br/>
+  <sub>在 <code>softmax(QKᵀ / √dₖ) V</code> 上圈出根号。下面是真实的预设按钮，预设可以在设置里改。</sub>
+</p>
+
+<p align="center">
+  <a href="docs/media/desktop-overlay.png"><img src="docs/media/desktop-overlay.png" alt="半透明画布盖在《Why is the sky blue?》网页上，原文和散射曲线从下面透出。节点里圈出了 I ∝ λ⁻⁴ 并追问「四次方是怎么来的？」" width="90%" /></a>
+  <br/>
+  <sub>桌面实录：读到 Rayleigh 散射时，框住散射曲线，在公式 <code>I ∝ λ⁻⁴</code> 上圈一笔就问。右上是另一条分支「那为什么夕阳是红的？」</sub>
+</p>
+
+## 放在哪，就从哪问下去
+
+过了两段，文章给出一张权重几乎全压在同一根柱子上的图。把它放到「softmax 饱和时会怎样？」那条回答上，目标亮起「从这里分叉」。上一问已经解释过饱和，下一问只需写「这张图里的权重已经饱和了吗？」
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <a href="docs/media/branch.png"><img src="docs/media/branch.png" alt="截图悬在「softmax 饱和时会怎样？」上，目标高亮，标签写着「从这里分叉」" /></a>
+      <br/><sub>① 截图悬在已有回答上，目标高亮。右键或 Esc 取消。</sub>
+    </td>
+    <td width="50%" valign="top">
+      <a href="docs/media/branch-draft.png"><img src="docs/media/branch-draft.png" alt="松手后生成子节点草稿，输入框里已填好追问" /></a>
+      <br/><sub>② 松手生成子节点。新问题自动带着上一问的图和回答，只需打一句「这张图里的权重已经饱和了吗？」</sub>
+    </td>
+  </tr>
+</table>
+
+宣传片用同一篇文章走了两遍这个流程。两轮问答里，示范的浏览器聊天操作切了四次窗口，用画布，把第二张图放回原回答就接上了上文，两轮都在原窗口完成。
+
+另一个念头，比如「我的代码里 `dₖ` 取多少？」，可以从根节点再分一支。每条线只带自己那一路的上下文，互不干扰。读完一篇文章，画布大概长这样：
+
+<p align="center">
+  <a href="docs/media/attention-tree.png"><img src="docs/media/attention-tree.png" alt="七个节点的 attention 讨论树：根问题附着公式截图，分出 softmax 饱和与代码实现两支，各自继续追问" width="90%" /></a>
+  <br/>
+  <sub>一篇 attention 文章读下来的七个节点：根问题附着公式，分出「softmax 饱和」和「代码里 dₖ 取多少」两支，各自再追问。</sub>
+</p>
+
+## 无限画布，乱了按一下就排好
+
+节点一多，重要程度就不一样了。一路追问下去的链条中间那几问只是过道，分出好几支的那一问才是路口。自动整理时，分叉处可以保留卡片，长链中间的节点可以收成圆点。想一直看着某个公式，右键选「锁定形态」，下次整理会移动卡片，同时保留它的大小和展开状态。
+
+乱了就按 `Shift+L`。主干像排版文字一样从左往右排，排满一行就换行，旁支挂在分叉点下面。
+
+<p align="center">
+  <a href="docs/media/arrange.gif"><img src="docs/media/arrange.gif" alt="一键整理动画：卡片移动到新位置，分叉关系保持相连" width="90%" /></a>
+  <br/>
+  <sub>真实的一键整理动画。卡片移到新位置，分叉一直连着。</sub>
+</p>
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <a href="docs/media/canvas-selection.png"><img src="docs/media/canvas-selection.png" alt="两个提示词条同时被选中，右侧圆点上悬浮预览答案" /></a>
+      <br/><sub>圆点、只留提示词、卡片、完全展开，四种形态随时切换。<code>Ctrl</code> 点选或框选多个节点，可以一起拖动、整理、改形态。</sub>
+    </td>
+    <td width="50%" valign="top">
+      <a href="docs/media/math.png"><img src="docs/media/math.png" alt="纸色主题下的回答：行内下标、块公式和代码原文" /></a>
+      <br/><sub>回答可以显示行内下标、独立公式和代码。图中用纸色主题呈现同一段 Markdown。</sub>
+    </td>
+  </tr>
+</table>
+
+鼠标停在圆点上可以预览那一问，点开后它就地展开，周围的节点自动让开。右键拖动平移画布，箭头拉得越长，移动越快。
 
 <details>
-<summary>看看一键整理这张画布的过程</summary>
+<summary><b>画布快捷键</b></summary>
+<br/>
 
-![同一张画布执行整理，卡片移动到新位置，分叉仍然相连。](docs/media/arrange.gif)
-
-图中问答是演示数据，画布和整理动画由 0.7.2 实际渲染。按 `Shift+L` 整理整张画布；按 `Ctrl+Shift+L` 会同时按分支结构调整卡片的显示大小。节点可以收成圆点、只留提示词、缩成卡片或完全展开。把鼠标停在圆点上能预览那一问。
+| 按键 | 作用 |
+| --- | --- |
+| `L` | 整理当前这棵树，选中多个节点时只整理选中的 |
+| `Shift+L` | 整理整张画布 |
+| `Ctrl+Shift+L` | 整理，同时按分支结构重设每个节点的显示大小 |
+| `1` `2` `3` `4` `0` | 选中节点改为圆点 / 卡片 / 展开 / 只留提示词 / 自动 |
+| `B` | 从选中节点分叉 |
+| `F` | 看全图 |
+| `Ctrl+Z` | 撤销圈画或撤销整理 |
+| 右键拖动 | 平移画布 |
+| 滚轮 | 缩放 |
 
 </details>
 
-## 屏幕上的另外三种问题
+## 录屏，问「从哪一帧开始变的？」
 
-- **「它是从哪一帧开始变的？」** 按 `Ctrl+Alt+R` 框住动图，再按一次结束。把录屏放到「饱和」那一问上，在时间条找到最高的柱子突然升起的那一帧，圈出来问。程序默认最多取八帧交给模型，也会考虑你标过的帧。
-- **「这一段有哪些词要先懂？」** 按 `Ctrl+Alt+E` 框住英文论文、哲学段落或文言文。模型先划出可能陌生的词，点一下看解释。划得太多就调高困惑阈值，漏词就调低。可以冻结这一块慢慢读，也可以跟随滚动。要深挖的词钉到画布，其余解释可以从历史里查。
-- **「我的实现为什么不一样？」** 在 IDE 边上接入项目正在用的 Claude Code 或 Codex 终端。截下报错，发到那条会话，Agent 可以按自身权限查看项目文件。直接在终端问，画布也会同步。Agent 工作时能看进展、插话或排队；答完后过程收起，节点保留最终回答。
+截图截不下时间。文章里有一张动图：维度一点点变大，权重慢慢全挤到一根柱子上。想问「从哪一刻开始算饱和」，就录下来。
 
-## 第一次使用
+按 `Ctrl+Alt+R` 框住动图，松手开始录，再按一次结束。红框和控制条不会被录进去。录屏和截图一样跟着鼠标走，可以放在「饱和」那一问上，从那里分叉。在时间条上拖到柱子冲上去的那一刻，圈出来再问。
 
-v0.7.2 提供便携 ZIP，升级需手动下载。以下安装器和托盘更新从 v0.8.0 开始提供。
+OttoAI 默认从一段录屏挑出**最多八张代表帧**，优先保留圈画过的帧，再挑首尾和画面变化明显的时刻，按时间顺序交给模型。
 
-1. 在 [GitHub Releases](https://github.com/TeaFishMeow/OttoAI/releases/latest) 的 **Assets** 下载安装包 `OttoAI-<版本>-windows-x64-setup.exe`，双击安装。它装在当前用户目录下，不需要管理员权限，开始菜单里会有「说的道理 OttoAI」。
-   想放在 U 盘或自己指定的目录，就下载便携版 `OttoAI-<版本>-windows-x64.zip`。完整解压后，双击里面的 `ShuoDeDaoLi.exe`。旁边的 `_internal` 文件夹需要一起保留。
-2. 程序启动在系统托盘。按 `Ctrl+Alt+W` 可打开或收起画布。第一次截图可用 `Ctrl+Alt+Q`；常用截图的话，右键托盘图标，勾选「中键模式」。四个全局快捷键都能在设置里换。
-3. 本机已安装并登录 **Claude Code 或 Codex CLI** 时，程序会自动检测，可以沿用该 CLI 的登录状态。也可以在设置中填写 Anthropic 或 OpenAI 兼容服务的地址和密钥。没有可用服务时会进入演示模式，方便先试操作。
+<p align="center">
+  <a href="docs/media/recording.png"><img src="docs/media/recording.png" alt="录屏预览停在 3.00 秒，第 4 根柱子被圈出，下方是采样选出的八帧，红框是圈过的那一帧" width="90%" /></a>
+  <br/>
+  <sub>上：在 3.00 秒圈出冲到 0.77 的那根柱子。下：采样函数实际选出的八帧，红框是有圈画的那一帧。</sub>
+</p>
 
-普通截图问答通过所选服务处理图片和文字。要使用已有项目的文件上下文，在画布工具栏的终端入口接入交互式 Agent 会话；Windows 的这个功能用 **psmux**。终端里的权限确认仍由你处理。
+## 划线读屏，不知道自己哪里不懂
 
-## 升级
+按 `Ctrl+Alt+E` 框住一段，屏幕冻结，快模型先把**你可能看不懂的词**划出来。点一个词，先给一句话，详细解释结合上下文现场生成。
 
-有稳定新版时，托盘会弹出提示，右键菜单最上面也会出现「升级到 x.y.z」。点一下，程序在后台下载并核对新版。如果 Agent 正在回答、还在等你在终端里确认，或者还有排队没发出的消息，它会等这些结束再升级。不想等就在托盘菜单点「现在就升级」：已经送达的那一轮会在新版启动后接着收回答。升级完成后新版自动启动，画布、截图、划线历史和 Agent 会话绑定都还在。
+<p align="center">
+  <a href="docs/media/reading.png"><img src="docs/media/reading.png" alt="在原文中点 logits，原位弹出解释，下面有「钉到画布」和「追问」" width="85%" /></a>
+  <br/>
+  <sub>点 <code>logits</code>：原位给出一句话和详细解释。要深挖就「钉到画布」（快捷键 <code>P</code>）或直接「追问」。</sub>
+</p>
 
-- **安装版**：静默覆盖安装，位置和开始菜单不变。
-- **便携版**：新版解压到旧目录旁边的 `OttoAI-<版本>` 文件夹，旧目录原样保留，确认没问题后可以自己删掉。开机自启会改为指向新目录。
+每个人不懂的词不一样。模型给每个词估一个「可能看不懂」的分数，**困惑阈值**决定显示到哪：划多了往右拖，漏了往左拖。分数一次算好，拖动只在本地筛选，不会重新请求模型。
 
-下载的文件必须和 Release 里 `SHA256SUMS.txt` 的校验值一致，并且由同一签名者签名，否则不会安装。预发布版本不会推送。托盘菜单的「关于」里可以手动检查更新，或关掉自动检查。程序只请求 GitHub 的公开 Release 信息，不上传任何数据。
+<p align="center">
+  <a href="docs/media/threshold.png"><img src="docs/media/threshold.png" alt="同一段文字，阈值 45% 时划出 dot product、logits、gradients 三个词，82% 时只留 logits" width="85%" /></a>
+  <br/>
+  <sub>同一段文字：阈值 45% 划出三个词，调到 82% 只留下 <code>logits</code>。</sub>
+</p>
 
-0.7.2 及更早的版本没有升级功能，需要手动装一次 0.8.0：从托盘退出旧版，运行安装包或解压新的便携版。两版读取同一份用户数据。
+<p align="center">
+  <a href="docs/media/classical-reading.png"><img src="docs/media/classical-reading.png" alt="《庖丁解牛》的正文里划出了多个词。点「肯綮」后，浮窗给出读音、句中含义和引申义，下方有钉到画布和追问按钮。" width="85%" /></a>
+  <br/><sub>换到《庖丁解牛》，点「肯綮」，看这个词为什么会出现在「技经肯綮之未尝」里。</sub>
+</p>
 
-## 数据放在哪里
+- **冻结 / 跟随**：冻结适合慢慢读一块，跟随模式下，滚动停稳后自动重新划线。
+- **回看历史。** 查过的词留在划线历史里，可以按词、解释或日期找回。选一个词钉到画布，或者把整张历史截图放上去继续划词。
+- **定位准**：用 Windows 自带的 OCR 在本地取得每个词的位置，划线贴在文字正下方。
 
-截图、录屏、问答和划线历史默认保存在 `%APPDATA%\ShuoDeDaoLi\`。托盘菜单可以打开数据目录。安装、升级和卸载都不会改动这个目录；彻底删除请在卸载后手动删掉它。使用在线服务时，提问涉及的文字、图片或代表帧会发送给所选服务。通过设置保存的 API Key 保存在本机 `settings.json`；分享问题时请只贴必要的报错片段。
+## 本机 Agent，边写代码边截图问
+
+画布能接上你本机正在运行的 **Claude Code** 或 **Codex** 终端会话，它们可以按各自的权限读写项目文件。
+
+测试挂了，中键框住 IDE 里的报错，丢到对应的会话上，问一句「怎么修？」。Agent 去查文件、改代码、重跑测试，进展显示在当前节点里，结束后收起过程、留下最终回答。
+
+<p align="center">
+  <a href="docs/media/agent.png"><img src="docs/media/agent.png" alt="IDE 中的 attn-lab 项目，失败测试的截图被放到画布上的 Claude 会话节点，问「测试挂了，怎么修？」" width="95%" /></a>
+  <br/>
+  <sub>宣传片画面：IDE 左边是代码，下方是失败的 <code>pytest</code>，右上把报错截图发给 attn-lab 的 Claude 会话。</sub>
+</p>
+
+已经登录 Claude Code 或 Codex CLI，就能沿用本机登录状态。程序把截图和问题交给绑定的会话。遇到文件操作的权限确认，你在终端里决定是否允许。
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <a href="docs/media/terminal-sync.png"><img src="docs/media/terminal-sync.png" alt="左为终端里的一轮问答，右为画布自动同步出的节点，过程收为两步" /></a>
+      <br/><b>终端里问，画布也同步。</b><sub>左边摘录了演示会话，右边是实际同步出的节点。即使你正在终端回看历史，画布也能从已绑定的 Agent 记录接收最终回答。</sub>
+    </td>
+    <td width="50%" valign="top">
+      <a href="docs/media/agent-queue.png"><img src="docs/media/agent-queue.png" alt="Codex 正在运行，节点里显示进展和已插入的补充，旁边一个独立节点在排队" /></a>
+      <br/><b>正在跑也能插话或排队。</b><sub>Agent 工作时可以看实时进展。<code>Ctrl+回车</code> 插入本轮补充，<code>回车</code> 排进下一轮，答完自动发送。</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <a href="docs/media/history.png"><img src="docs/media/history.png" alt="Agent 会话对话框：接入已有的 attention-lab，搜 softmax 命中第 3 轮" /></a>
+      <br/><b>接入已有会话，补回历史。</b><sub>接上已经开着的会话，搜关键词找到起点，例如 softmax 命中第 3 轮，再把更早的几轮补回画布。</sub>
+    </td>
+    <td width="50%" valign="top">
+      <a href="docs/media/side-question.png"><img src="docs/media/side-question.png" alt="从「把注意力缩放改好，再跑测试」那一轮旁问 logits 和概率差在哪里，虚线连到一次性叶子" /></a>
+      <br/><b>顺便问一句，不打断主线。</b><sub>在输入框里写 <code>/btw</code>，或从任意一段本机 Claude / Codex 对话旁问。回答挂成虚线连着的一次性叶子，原会话照常运行。</sub>
+    </td>
+  </tr>
+</table>
+
+在画布上选中会话节点按 `T`，可以打开外部终端。Windows 的双向会话绑定使用 **psmux**，中途插话需要其支持 `send-paste`。只想旁问时，也可以直接从已保存的本机 Claude 或 Codex 对话发起，无需 tmux 或 psmux。每次旁问生成一个单独的叶子。
+
+---
+
+## 一分钟上手
+
+当前公开稳定版是 **v0.7.2**，提供 Windows x64 便携 ZIP。
+
+1. 在 [Releases](https://github.com/TeaFishMeow/OttoAI/releases/latest) 的 **Assets** 下载便携 ZIP，**完整解压**后双击 `ShuoDeDaoLi.exe`。旁边的 `_internal` 文件夹需要一起保留。
+2. 程序启动后在系统托盘。右键托盘图标，勾选「**中键模式**」，之后在任何窗口按住中键拖动就能截图。
+3. 选一个模型服务：
+   - 本机已安装并登录 **Claude Code** 或 **Codex CLI**：程序会自动检测，沿用它的登录状态，什么都不用填，
+   - 或者在设置里填写 **Anthropic** 或 **OpenAI 兼容服务**的地址和密钥，
+   - 什么都没有时进入**演示模式**，可以先把操作试一遍。
+
+| 全局快捷键 | 作用 |
+| --- | --- |
+| 中键拖动 | 截图（需在托盘开启中键模式） |
+| `Ctrl+Alt+Q` | 截图提问 |
+| `Ctrl+Alt+W` | 打开 / 收起画布 |
+| `Ctrl+Alt+E` | 划线读屏 |
+| `Ctrl+Alt+R` | 区域录屏，再按一次完成 |
+
+四个快捷键都可以在设置里改。
+
+> [!NOTE]
+> **主分支的 0.8.0**：主分支已经包含 Windows 安装包（按当前用户安装，不需要管理员权限）、托盘一键升级和「关于」菜单，目前还没有公开的 0.8.0 Release。想提前试用可以[从源码运行](#从源码运行)。
+
+<details>
+<summary><b>0.8.0 的升级方式（发布后适用）</b></summary>
+<br/>
+
+- 有稳定新版时，托盘会弹出提示，右键菜单最上面出现「升级到 x.y.z」。点一下，程序在后台下载并核对新版。
+- 如果 Agent 正在回答、在等你确认，或者还有排队没发出的消息，升级会等它们结束。不想等就点「现在就升级」，已经送达的那一轮会在新版启动后接着收回答。
+- 安装版静默覆盖安装。便携版会把新版解压到旧目录旁边的 `OttoAI-<版本>` 文件夹，旧目录原样保留。
+- 下载的文件必须和 Release 里 `SHA256SUMS.txt` 的校验值一致，并且由同一签名者签名，否则不会安装。预发布版本不会推送。检查更新时只读取 GitHub 公开的 Release 信息。
+- **0.7.2 没有升级功能**。0.8.0 发布后需要手动装一次：从托盘退出旧版，再运行安装包或解压新的便携版。两版读取同一份用户数据。
+
+</details>
+
+<sub>本页使用演示文章、问答和会话记录。图像来自实际应用界面、项目验收录屏和宣传片，代表帧与终端记录摘录另行排版。</sub>
+
+## 数据与隐私
+
+- 截图、录屏、问答和划线历史都保存在本机 `%APPDATA%\ShuoDeDaoLi\`，托盘菜单可以直接打开这个目录。升级和卸载都不会改动它。
+- 使用在线服务时，提问涉及的文字、图片或录屏代表帧，以及划线读屏时框选的内容，会发送给你选的服务。划线定位用的 OCR 在本机完成。
+- 在设置里填写的 API Key 保存在本机 `settings.json`。
+- 绑定的 Agent 能按自身权限访问项目文件。它的权限确认仍由你在终端里处理。
 
 ## 从源码运行
 
@@ -65,23 +286,39 @@ py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe -m sdd --canvas
 ```
 
-双击 `run_windows.bat` 也可以创建运行环境。开发时将 `SDD_HOME` 设到单独的目录，就可以启动独立画布。运行测试：
+也可以双击 `run_windows.bat` 创建运行环境。开发时把 `SDD_HOME` 设到单独的目录，就能启动一张独立的画布。
+
+<details>
+<summary><b>测试与打包</b></summary>
+<br/>
 
 ```powershell
 .\.venv\Scripts\python.exe -m pip install -c constraints-windows.txt pytest
 .\.venv\Scripts\python.exe -m pytest -q tests
 ```
 
-`build_windows.bat` 会运行测试、打包便携版，装有 [Inno Setup 6.3+](https://jrsoftware.org/isinfo.php) 时同时生成安装包，产物和校验清单在 `release` 目录。UI、终端解析、历史同步和排队测试使用临时数据和测试 Agent。涉及特定终端或平台的用例会按环境跳过。
+`build_windows.bat` 会运行测试并打包便携版。装有 [Inno Setup 6.3+](https://jrsoftware.org/isinfo.php) 时同时生成安装包，产物和校验清单在 `release` 目录。UI、终端解析、历史同步和排队测试使用临时数据和测试 Agent，依赖特定终端或平台的用例会按环境跳过。
 
-正式版本由 GitHub Actions 从版本标签自动构建、签名、自检后发布，流程见 [发布说明](docs/RELEASING.md)。
+正式版本由 GitHub Actions 从版本标签自动构建、签名、自检后发布，流程见[发布说明](docs/RELEASING.md)，每版的改动见 [CHANGELOG](CHANGELOG.md)。
+
+</details>
 
 ## 反馈问题
 
-请在 [Issues](https://github.com/TeaFishMeow/OttoAI/issues) 写明版本、Windows 版本、复现步骤、实际和预期效果。画布显示问题请附显示器缩放比例和主题；终端同步问题请附 CLI、psmux 版本及当时是否在回看历史。可以用 `ShuoDeDaoLi.exe --selfcheck` 检查截图、快捷键、OCR 和录屏，结果写入数据目录的 `selfcheck.txt`。
+请在 [Issues](https://github.com/TeaFishMeow/OttoAI/issues) 写明版本、Windows 版本、复现步骤，以及实际效果和预期效果。
+
+- 画布显示问题：请附显示器缩放比例和主题。
+- 终端同步问题：请附 CLI 和 psmux 的版本，以及当时是否在回看历史。
+- 运行 `ShuoDeDaoLi.exe --selfcheck` 可以检查截图、快捷键、OCR 和录屏，结果写入数据目录的 `selfcheck.txt`。
 
 ## 许可证
 
-OttoAI 的项目代码（含 v0.7.2）采用 [GNU 通用公共许可证第 3 版（GPL-3.0-only）](LICENSE)。你可以自由使用、修改和再分发；分发修改版或二进制包时，需要同样以 GPLv3 提供对应源码。每个 Release 都附带该版本的完整源码包。
+OttoAI 的项目代码（含 v0.7.2）采用 [GNU 通用公共许可证第 3 版（GPL-3.0-only）](LICENSE)。你可以自由使用、修改和再分发，分发修改版或二进制包时，需要同样以 GPLv3 提供对应源码。Windows 安装包和便携包用到的第三方组件及其许可见[第三方声明](THIRD_PARTY.md)。
 
-Windows 安装包和便携包采用的第三方组件及其许可见 [第三方声明](THIRD_PARTY.md)。
+---
+
+<p align="center">
+  <b>说的道理就是那把轮椅 ♿️ 你只管读，道理它替你说。</b>
+  <br/><br/>
+  觉得好用的话，请在右上角点个 ⭐ Star。
+</p>
