@@ -1,4 +1,8 @@
-﻿<p align="center">
+﻿<h1 align="center"><img src="assets/icon.png" width="48" height="48" align="middle" alt="" /> 说的道理 · OttoAI</h1>
+
+<p align="center">你的桌面 AI 轮椅，帮你说一切的道理。♿️</p>
+
+<p align="center">
   <a href="https://cdn.jsdelivr.net/gh/TeaFishMeow/OttoAI@bea167a492594200410d50b406cd85b8b6f6c1ef/docs/media/desktop-overlay.mp4">
     <picture>
       <source media="(prefers-reduced-motion: reduce)" srcset="docs/media/desktop-overlay.png" />
@@ -9,8 +13,6 @@
   <a href="https://cdn.jsdelivr.net/gh/TeaFishMeow/OttoAI@bea167a492594200410d50b406cd85b8b6f6c1ef/docs/media/desktop-overlay.mp4"><b>▶ 看 29 秒实录 · 从框图提问到 Claude 回答</b></a>
   &nbsp;·&nbsp; <a href="docs/media/desktop-overlay.png">看悬浮时的截图</a>
 </p>
-
-<h1 align="center">你的桌面 AI 轮椅，帮你说一切的道理。♿️</h1>
 
 <p align="center">
   在你正在用的 Windows 应用上展开一张半透明画布。框住看不懂的地方，把图放到哪条回答上，就从那里接着问。收起画布，继续读刚才那一行。
