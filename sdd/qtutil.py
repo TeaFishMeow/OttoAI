@@ -3,9 +3,10 @@ from __future__ import annotations
 
 import threading
 import traceback
+from pathlib import Path
 
 from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QObject, QPoint, QPointF, QRect, Qt, Signal, Slot
-from PySide6.QtGui import (QColor, QCursor, QFont, QGuiApplication, QIcon, QImage, QPainter, QPainterPath,
+from PySide6.QtGui import (QColor, QCursor, QGuiApplication, QIcon, QImage, QPainter, QPainterPath,
                            QPen, QPixmap)
 
 from . import theme
@@ -198,26 +199,7 @@ def attachment_images(store, att, max_video_frames: int = 8, max_side=1568):
 
 
 def app_icon() -> QIcon:
-    pm = QPixmap(64, 64)
-    pm.fill(Qt.transparent)
-    p = QPainter(pm)
-    p.setRenderHint(QPainter.Antialiasing)
-    p.setBrush(ACCENT)
-    p.setPen(Qt.NoPen)
-    path = QPainterPath()
-    path.addRoundedRect(4, 6, 56, 42, 14, 14)
-    path.moveTo(16, 44)
-    path.lineTo(12, 60)
-    path.lineTo(30, 46)
-    p.drawPath(path)
-    p.setPen(QColor("white"))
-    f = QFont()
-    f.setPixelSize(26)
-    f.setBold(True)
-    p.setFont(f)
-    p.drawText(QRect(4, 6, 56, 42), Qt.AlignCenter, "理")
-    p.end()
-    return QIcon(pm)
+    return QIcon(str(Path(__file__).resolve().parent.parent / "assets" / "icon.png"))
 
 
 STYLE = theme.APP_CSS
