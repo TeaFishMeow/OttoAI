@@ -4,7 +4,7 @@ name: Release
 #   verify  从草稿 Release 下载 → 校验和、签名 → 静默安装、自检、单实例、覆盖升级、卸载 → 便携包启动
 #   publish 自检通过后发布（在仓库 Settings → Environments → release 里可以要求人工批准）
 # 签名需要仓库 Secrets：WINDOWS_CERT_PFX_BASE64（PFX 文件的 base64）和 WINDOWS_CERT_PASSWORD。
-# 没有配置时正式标签会失败；手动运行（workflow_dispatch）可以勾选 allow_unsigned 做演练。
+# 稳定版必须签名。推送 -rc.N 标签时可公开未签名的候选版，手动勾选 allow_unsigned 的演练仍停在草稿。
 on:
   push:
     tags: ['v*']
@@ -76,8 +76,14 @@ jobs:
           PFX: ${{ !inputs.allow_unsigned && secrets.WINDOWS_CERT_PFX_BASE64 || '' }}
           PFX_PASSWORD: ${{ !inputs.allow_unsigned && secrets.WINDOWS_CERT_PASSWORD || '' }}
           ALLOW_UNSIGNED: ${{ github.event.inputs.allow_unsigned }}
+          PUBLIC_RC: ${{ github.event_name == 'push' && steps.tag.outputs.prerelease == 'true' && contains(env.TAG, '-rc.') }}
         run: |
           if (-not $env:PFX) {
+            if ($env:PUBLIC_RC -eq 'true') {
+              Write-Host '发布未签名的公开候选版'
+              "signed=false" >> $env:GITHUB_OUTPUT
+              exit 0
+            }
             if ($env:ALLOW_UNSIGNED -eq 'true') {
               Write-Warning '没有签名证书：本次产物未签名，只能用于演练'
               "signed=false" >> $env:GITHUB_OUTPUT
@@ -153,7 +159,8 @@ jobs:
           if ($LASTEXITCODE) { throw 'Release notes failed' }
           if ('${{ steps.cert.outputs.signed }}' -ne 'true') {
             $notes = Get-Content -Raw release-notes.md
-            Set-Content -Encoding utf8 release-notes.md ("**未签名安装演练，仅供测试。**`n`n" + $notes)
+            $label = if ('${{ github.event_name }}' -eq 'push') { '**Windows 公开预览版，安装包和便携版均未签名。请核对 SHA256SUMS.txt 后手动安装。**' } else { '**未签名安装演练，仅供测试。**' }
+            Set-Content -Encoding utf8 release-notes.md ("$label`n`n" + $notes)
           }
           python tools/release.py sums release
 
@@ -313,7 +320,7 @@ jobs:
           if (-not (Test-Path $data)) { throw '卸载删掉了用户数据' }
 
   publish:
-    if: needs.build.outputs.signed == 'true'
+    if: needs.build.outputs.signed == 'true' || (github.event_name == 'push' && needs.build.outputs.prerelease == 'true' && contains(github.ref_name, '-rc.'))
     needs: [build, verify]
     runs-on: ubuntu-latest
     environment: release

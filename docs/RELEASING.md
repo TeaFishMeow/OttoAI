@@ -35,7 +35,9 @@
 | `WINDOWS_CERT_PFX_BASE64` | 代码签名证书（PFX）的 base64：PowerShell 里 `[Convert]::ToBase64String([IO.File]::ReadAllBytes('cert.pfx'))` |
 | `WINDOWS_CERT_PASSWORD` | PFX 的密码 |
 
-没有这两个 Secret 时，正式标签的构建会失败。演练可以在 Actions 页面手动运行 Release，从 main 选择当前源码对应的版本号，勾选 `allow_unsigned`；未签名的产物只会留在草稿里，不会发布。
+稳定版需要配置这两个 Secret。需要公开测试安装包时，可以推送 `vX.Y.Z-rc.N` 标签。缺少证书时，工作流会标注 Windows 包未签名，完成安装、启动和校验测试后发布为 GitHub 预发布版。稳定版的自动更新只读取稳定发行版。
+
+内部演练可在 Actions 页面手动运行 Release，勾选 `allow_unsigned`。这条路径生成的未签名包停在草稿。
 
 证书来源：开源项目可以申请 [SignPath Foundation](https://signpath.org/) 的免费签名，或使用 Azure Trusted Signing、商业 OV/EV 证书。换用云签名服务时，替换工作流里 "Sign application" 和 "Installer" 两步的签名命令即可。
 
