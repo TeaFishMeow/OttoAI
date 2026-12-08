@@ -13,6 +13,8 @@ import os
 import struct
 from typing import Iterable, Optional
 
+from .i18n import tr
+
 
 def _chunk_hdr(fourcc: bytes, size: int) -> bytes:
     return fourcc + struct.pack("<I", size)
@@ -96,7 +98,7 @@ class AviReader:
         with open(path, "rb") as f:
             data_head = f.read(12)
             if data_head[:4] != b"RIFF" or data_head[8:12] != b"AVI ":
-                raise ValueError("不是 AVI 文件")
+                raise ValueError(tr("video.not_an_avi_file"))
             self._scan(f, 12, os.path.getsize(path))
 
     def _scan(self, f, start, end):

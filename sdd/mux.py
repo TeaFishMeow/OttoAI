@@ -21,6 +21,8 @@ import tempfile
 import threading
 from dataclasses import dataclass
 from typing import Optional
+from .i18n import tr
+
 
 IS_WIN = sys.platform == "win32"
 NAME_RE = re.compile(r"^[A-Za-z0-9_\-]{1,64}$")       # 会话名：不含 : . 空格（避免目标解析歧义）
@@ -106,7 +108,7 @@ class PaneInfo:
         return f"{self.session}:{self.window}.{self.pane}"
 
     def label(self) -> str:
-        return f"{self.target}（{self.pane_id} · {self.command or '?'} · 窗口「{self.window_name}」）"
+        return tr("mux.window").format(target=self.target, pane_id=self.pane_id, command=self.command or '?', window=self.window_name)
 
 
 def find_exe(kind: str = "", override: str = "") -> tuple:
@@ -159,18 +161,18 @@ class Mux:
 
     def run(self, *args, timeout: float = None) -> str:
         if not self.available:
-            raise MuxError(f"没有找到 {self.backend}（{self.exe or '未安装'}）")
+            raise MuxError(tr("mux.could_not_find").format(backend=self.backend, exe=self.exe or tr("mux.not_installed")))
         try:
             r = subprocess.run(self.argv(*args), capture_output=True, timeout=timeout or self.timeout,
                                env=self.env(), stdin=subprocess.DEVNULL, creationflags=NO_WINDOW)
         except subprocess.TimeoutExpired:
-            raise MuxError(f"{self.backend} 没有响应（{args[0]}）")
+            raise MuxError(tr("mux.did_not_respond").format(backend=self.backend, cmd=args[0]))
         except OSError as e:
-            raise MuxError(f"无法运行 {self.backend}：{e}")
+            raise MuxError(tr("mux.could_not_run").format(backend=self.backend, err=e))
         out = r.stdout.decode("utf-8", "replace")
         if r.returncode != 0:
             err = (r.stderr.decode("utf-8", "replace") or out).strip()
-            raise MuxError(err or f"{args[0]} 失败（{r.returncode}）")
+            raise MuxError(err or tr("mux.failed").format(cmd=args[0], rc=r.returncode))
         return out
 
     def exact(self, session: str) -> str:
@@ -223,15 +225,15 @@ class Mux:
         panes = self.list_panes(session)
         hits = [p for p in panes if p.window == str(window) and p.pane == str(pane)]
         if not hits:
-            raise MuxError(f"会话「{session}」里已经没有窗格 {window}.{pane}")
+            raise MuxError(tr("mux.session_no_longer_has_pane").format(session=session, target=f"{window}.{pane}"))
         if len(hits) > 1:
-            raise MuxError(f"会话「{session}」里有多个窗格都叫 {window}.{pane}，无法确定目标")
+            raise MuxError(tr("mux.session_has_several_panes_named").format(session=session, target=f"{window}.{pane}"))
         p = hits[0]
         if pane_id and p.pane_id != pane_id:
-            raise MuxError(f"窗格 {window}.{pane} 已经换成了另一个，请重新确认")
+            raise MuxError(tr("mux.pane_was_replaced_another_please").format(target=f"{window}.{pane}"))
         same_id = [q for q in panes if pane_id and q.pane_id == pane_id]
         if len(same_id) > 1:
-            raise MuxError(f"会话「{session}」里窗格 id {pane_id} 重复，无法确定目标")
+            raise MuxError(tr("mux.session_has_duplicate_pane_id").format(session=session, pane_id=pane_id))
         return p
 
     def capture(self, p: PaneInfo, lines: int = 2000, escapes: bool = True) -> str:
@@ -355,16 +357,16 @@ class Mux:
     # ------------------------------------------------------------ 会话
     def new_session(self, name: str, workdir: str, command: list, width: int = 160, height: int = 48) -> PaneInfo:
         if not NAME_RE.match(name):
-            raise MuxError("会话名只能用字母、数字、- 和 _（1–64 个字符）")
+            raise MuxError(tr("mux.session_names_may_only_use"))
         if self.has_session(name):
-            raise MuxError(f"已经有一个叫「{name}」的会话了")
+            raise MuxError(tr("mux.a_session_named_already_exists").format(name=name))
         if not os.path.isdir(workdir):
-            raise MuxError(f"工作目录不存在：{workdir}")
+            raise MuxError(tr("mux.working_directory_does_not_exist").format(directory=workdir))
         env_args = self.pane_color_args()
         self.run("new-session", "-d", "-s", name, "-c", workdir, "-x", width, "-y", height, *env_args, *command)
         panes = self.list_panes(name)
         if len(panes) != 1:
-            raise MuxError(f"新会话「{name}」的窗格数不对（{len(panes)}）")
+            raise MuxError(tr("mux.new_session_has_wrong_number").format(name=name, n=len(panes)))
         return panes[0]
 
     def pane_color_args(self) -> list:
@@ -537,7 +539,7 @@ def agent_process(p: PaneInfo, table: Optional[dict] = None) -> tuple:
     """窗格里的 Agent 进程。返回 (kind, pid, 依据)；kind 为空 = 没找到（pid 为 0）。
     依据进程树（窗格的进程及其后代，按层次从近到远，取最靠近窗格的那一个），不看屏幕内容：屏幕上的字谁都可以打出来。"""
     if p.dead:
-        return "", 0, "窗格已退出"
+        return "", 0, tr("mux.the_pane_has_exited")
     direct = classify_process(p.command, "")
     table = table if table is not None else _proc_table()
     if p.pid and table:
@@ -554,15 +556,15 @@ def agent_process(p: PaneInfo, table: Optional[dict] = None) -> tuple:
                 if x in table:
                     k = classify_process(table[x][1], table[x][2])
                     if k:
-                        return k, x, f"进程 {table[x][1]}（pid {x}）"
+                        return k, x, tr("mux.process_pid").format(name=table[x][1], pid=x)
                 nxt += kids.get(x, [])
             level = nxt
         if direct:
-            return direct, 0, f"当前命令 {p.command}"
-        return "", 0, f"窗格里运行的是「{p.command or '未知'}」，不是 Claude / Codex"
+            return direct, 0, tr("mux.current_command").format(cmd=p.command)
+        return "", 0, tr("mux.pane_running_claude_codex").format(cmd=p.command or tr('mux.unknown'))
     if direct:
-        return direct, 0, f"当前命令 {p.command}"
-    return "", 0, f"窗格里运行的是「{p.command or '未知'}」，不是 Claude / Codex"
+        return direct, 0, tr("mux.current_command").format(cmd=p.command)
+    return "", 0, tr("mux.pane_running_claude_codex").format(cmd=p.command or tr('mux.unknown'))
 
 
 def agent_identity(p: PaneInfo, table: Optional[dict] = None) -> dict:
@@ -588,7 +590,8 @@ def terminal_candidates(mux: Mux, session: str) -> list:
     if IS_WIN:
         wt = shutil.which("wt.exe") or shutil.which("wt")
         if wt and not any(";" in arg for arg in attach):
-            tab = [wt, "-w", "new", "new-tab", "--suppressApplicationTitle", "--title", f"说的道理 · {session}"]
+            tab = [wt, "-w", "new", "new-tab", "--suppressApplicationTitle",
+                   "--title", tr("mux.shuodedaoli").format(session=session)]
             if not user_wants_no_color():
                 tab += ["--colorScheme", "Solarized Dark", "--tabColor", "#268b87"]
             return [tab + attach, attach]
@@ -608,7 +611,7 @@ def terminal_candidates(mux: Mux, session: str) -> list:
 def terminal_argv(mux: Mux, session: str) -> list:
     c = terminal_candidates(mux, session)
     if not c:
-        raise MuxError("没有找到可用的终端程序（可以设置环境变量 SDD_TERMINAL）")
+        raise MuxError(tr("mux.usable_terminal_program_found_you"))
     return c[0]
 
 
@@ -634,19 +637,19 @@ def open_terminal(mux: Mux, session: str, verify: float = 4.0, poll: float = 0.2
         try:
             _launch(mux, argv)
         except OSError as e:
-            res["tried"].append((argv[0], f"启动失败：{e}"))
+            res["tried"].append((argv[0], tr("mux.failed_to_start").format(err=e)))
             continue
         if before is None:
             res["ok"] = None
-            res["tried"].append((argv[0], "已启动（无法查询是否接上）"))
+            res["tried"].append((argv[0], tr("mux.started_cannot_check_whether_attached")))
             return res
         t0 = time.time()
         while time.time() - t0 < verify:
             n = mux.attached_count(session)
             if n is not None and n > before:
                 res["ok"] = True
-                res["tried"].append((argv[0], "已接上"))
+                res["tried"].append((argv[0], tr("mux.attached")))
                 return res
             time.sleep(poll)
-        res["tried"].append((argv[0], f"{verify:.0f} 秒内没有接上会话"))
+        res["tried"].append((argv[0], tr("mux.did_attach_session_within_s").format(n=f"{verify:.0f}")))
     return res

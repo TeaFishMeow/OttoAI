@@ -35,7 +35,7 @@ from PySide6.QtWidgets import (QApplication, QComboBox, QDialog, QDialogButtonBo
                                QToolButton, QVBoxLayout, QWidget)
 
 from . import layout, motion, theme
-from .ai import SYSTEM_CHAT, ChatImage
+from .ai import ChatImage, system_chat
 from .i18n import tr
 from .icons import IconButton, draw_icon, icon
 from .qtutil import (ACCENT, CARD, CARD_EDGE, INK, MUTED, UNDERLINE, attachment_images, draw_strokes,
@@ -66,21 +66,21 @@ BTW_RE = re.compile(r"^/btw(?:\s+(.*))?$", re.S | re.I)   # 输入框里的 /btw
 
 # 节点上的悬停动作：key -> (图标, 中文名, 说明)
 NODE_ACTIONS = {
-    "branch": ("branch", "分叉", "B"),
-    "continue": ("ask", "在会话末尾接着问", "B"),
-    "read": ("read", "划线读图", "G"),
-    "open": ("open", "展开", "双击 / 3"),
-    "card": ("card", "收成卡片", "双击 / 2"),
-    "dot": ("dot", "收成圆点", "1"),
-    "prompt": ("card", "提示词条", "4"),
-    "terminal": ("terminal", "打开终端", "T"),
-    "sync": ("sync", "同步终端里的轮次", "S"),
+    "branch": ("branch", "sessions.branch", "B"),
+    "continue": ("ask", "canvas.continue_end_session_2", "B"),
+    "read": ("read", "canvas.read_image", "G"),
+    "open": ("open", "icons.expand", "app.double_click_3"),
+    "card": ("card", "canvas.shrink_to_card", "app.double_click_2"),
+    "dot": ("dot", "icons.shrink_to_dot", "1"),
+    "prompt": ("card", "canvas.prompt_pill", "4"),
+    "terminal": ("terminal", "canvas.open_terminal", "T"),
+    "sync": ("sync", "canvas.sync_turns_from_terminal", "S"),
 }
 
-# 显示形态：(形态, 名字, 图标, 快捷键)。从小到大：圆点 < 提示词条 < 卡片 < 展开
-MODE_CHOICES = (("auto", "自动", "fit", "0"), ("dot", "圆点", "dot", "1"),
-                ("prompt", "提示词条", "card", "4"), ("card", "卡片", "card", "2"),
-                ("open", "展开", "open", "3"))
+# 显示形态：(形态, 名字的目录键, 图标, 快捷键)。从小到大：圆点 < 提示词条 < 卡片 < 展开
+MODE_CHOICES = (("auto", "session_dialog.auto", "fit", "0"), ("dot", "canvas.dot", "dot", "1"),
+                 ("prompt", "canvas.prompt_pill", "card", "4"), ("card", "icons.card", "card", "2"),
+                 ("open", "icons.expand", "open", "3"))
 
 # 会话状态 → 颜色键（theme.color）
 SESSION_STATE_COLOR = {"idle": "ok", "busy": "gloss", "approval": "accent", "draft": "gloss", "checking": "muted",
@@ -212,7 +212,7 @@ def _fmt_secs(s) -> str:
 def _step_parts(kind: str, title: str):
     """一步的（前缀, 文字, 颜色）：工具调用 ›，中途说明淡色，追问用强调色。"""
     if kind == "steer":
-        return "↳ ", tr("追问：") + title, ACCENT
+        return "↳ ", tr("canvas.follow_up") + title, ACCENT
     if kind == "say":
         return "  ", title, MUTED
     return "› ", title, INK
@@ -498,14 +498,14 @@ class NodeItem(QGraphicsObject):
         if since and self.node.meta.get("delivered"):
             parts.append(_fmt_secs(time.time() - since))
         if lv.get("n"):
-            parts.append(tr("{n} 步").format(n=lv["n"]))
+            parts.append(tr("canvas.steps").format(n=lv["n"]))
         return " · ".join(parts)
 
     def process_label(self) -> str:
         pr = self.process()
-        parts = [tr("过程 · {n} 步").format(n=pr.get("n", 0))]
+        parts = [tr("canvas.process_steps").format(n=pr.get("n", 0))]
         if pr.get("steers"):
-            parts.append(tr("{n} 次追问").format(n=len(pr["steers"])))
+            parts.append(tr("canvas.follow_ups").format(n=len(pr["steers"])))
         if pr.get("secs"):
             parts.append(_fmt_secs(pr["secs"]))
         return ("▾ " if self.show_process else "▸ ") + " · ".join(parts)
@@ -514,10 +514,10 @@ class NodeItem(QGraphicsObject):
         pr = self.process()
         steps = [tuple(s) for s in pr.get("steps") or ()]
         hidden = pr.get("n", 0) - len(steps)
-        return ([("say", tr("（更早的 {n} 步没有保留）").format(n=hidden))] if hidden > 0 else []) + steps
+        return ([("say", tr("canvas.earlier_steps_were_not_kept").format(n=hidden))] if hidden > 0 else []) + steps
 
     def _prompt_text(self) -> str:
-        return self.node.prompt or tr("（只有图）")
+        return self.node.prompt or tr("ai.image_only")
 
     def _prompt_color(self) -> QColor:
         return INK if self.node.prompt else MUTED
@@ -562,7 +562,7 @@ class NodeItem(QGraphicsObject):
         n = self.node
         t = " ".join((n.prompt or "").split())
         if not t:
-            t = tr("（只有图）") if n.attachments else tr("（空）")
+            t = tr("ai.image_only") if n.attachments else tr("canvas.empty")
         return ("⑂ " if n.origin == "fork" else "") + t
 
     def is_picked(self) -> bool:
@@ -584,32 +584,32 @@ class NodeItem(QGraphicsObject):
         if n.session_id and n.status == PENDING:
             w = n.meta.get("waiting")
             if w == "approval":
-                return ic, tr("待确认"), theme.ACCENT
+                return ic, tr("canvas.awaiting_confirmation"), theme.ACCENT
             if w == "scrolling":
-                return ic, tr("待发送"), theme.ACCENT
-            return ic, (tr("运行中") if n.meta.get("live") or n.meta.get("delivered") else tr("发送中")), UNDERLINE
+                return ic, tr("canvas.ready_to_send"), theme.ACCENT
+            return ic, (tr("canvas.running") if n.meta.get("live") or n.meta.get("delivered") else tr("canvas.sending")), UNDERLINE
         if self.c.store.is_queued(n):
             ses = self.session()
-            return ic, (tr("已暂停") if ses is not None and ses.queue_paused else tr("排队")), \
+            return ic, (tr("canvas.paused") if ses is not None and ses.queue_paused else tr("canvas.queued_2")), \
                 (theme.DANGER if ses is not None and ses.queue_paused else ACCENT)
         if n.session_id and n.status == DRAFT and n.meta.get("error"):
-            return ic, tr("未发送"), theme.DANGER
+            return ic, tr("canvas.not_sent"), theme.DANGER
         if n.status == DRAFT:
-            return ic, tr("草稿"), ACCENT
+            return ic, tr("canvas.draft"), ACCENT
         if n.status == PENDING:
-            return ic, tr("连接中"), UNDERLINE
+            return ic, tr("canvas.connecting"), UNDERLINE
         if n.status == STREAMING:
-            return ic, tr("回答中"), UNDERLINE
+            return ic, tr("canvas.answering_2"), UNDERLINE
         if n.status == ERROR:
-            return ic, tr("出错"), theme.DANGER
+            return ic, tr("canvas.error_2"), theme.DANGER
         return ic, _when(n.created), MUTED
 
     def _corner_tip(self) -> str:
         n = self.node
         full = time.strftime("%Y-%m-%d %H:%M", time.localtime(n.created))
         label, _ = self._status()
-        extra = {"terminal": tr("在终端里问的") if n.origin == "terminal" else tr("Agent 会话"),
-                 "pin": tr("来自划线"), "branch": tr("一次性分叉：只有这一个回答")}.get(self._corner()[0], "")
+        extra = {"terminal": tr("canvas.asked_in_the_terminal") if n.origin == "terminal" else tr("canvas.agent_session"),
+                 "pin": tr("canvas.from_underlines"), "branch": tr("canvas.one_off_fork_only_answer")}.get(self._corner()[0], "")
         parts = [x for x in (extra, label if n.status != DONE else "", full) if x]
         return "\n".join(parts)
 
@@ -936,11 +936,11 @@ class NodeItem(QGraphicsObject):
         if self.node.session_id:
             tail = self.c.store.session_tail(self.node.session_id)
             if tail is not None and tail.status == DRAFT:
-                return tr("追加到会话末尾的草稿")
-            return tr("接到会话末尾")
+                return tr("canvas.draft_appended_end_session")
+            return tr("canvas.continue_end_session_3")
         if self.node.origin == "fork":
-            return tr("新话题（这个叶子不能追问）")
-        return tr("追加到这个草稿") if self.node.status == DRAFT else tr("从这里分叉")
+            return tr("canvas.new_topic_follow_up_leaf")
+        return tr("canvas.append_to_this_draft") if self.node.status == DRAFT else tr("canvas.branch_from_here")
 
     # ------------------------------------------------------------ 悬停动作
     def actions(self) -> list:
@@ -1072,26 +1072,26 @@ class NodeItem(QGraphicsObject):
             k = next((i + 1 for i, x in enumerate(q) if x is n), 0)
             why = getattr(ses, "queue_paused", "") if ses is not None else ""
             if why:
-                return tr("排队 #{k} · 已暂停：{why}").format(k=k, why=why[:30]), theme.DANGER
-            return tr("排队 #{k} · 上一轮答完后自动发送").format(k=k), ACCENT
+                return tr("canvas.queued_paused").format(k=k, why=why[:30]), theme.DANGER
+            return tr("canvas.queued_sends_after_previous_turn").format(k=k), ACCENT
         if n.session_id and n.status == PENDING:
             w = n.meta.get("waiting")
             if w == "approval":
-                return tr("等你在终端里确认"), theme.ACCENT
+                return tr("agentscreen.waiting_you_confirm_terminal"), theme.ACCENT
             if w == "scrolling":
-                return tr("你在终端里滚动查看 · 退出滚动后自动发送"), theme.ACCENT
+                return tr("canvas.you_scrolling_terminal_sends_after"), theme.ACCENT
             if n.meta.get("live"):
-                return tr("终端里正在进行 · Agent 运行中…"), UNDERLINE
+                return tr("canvas.progress_terminal_agent_running"), UNDERLINE
             if not n.meta.get("delivered"):
-                return tr("正在发送到终端…"), UNDERLINE
-            return tr("Agent 运行中…"), UNDERLINE
+                return tr("canvas.sending_to_the_terminal"), UNDERLINE
+            return tr("canvas.agent_running"), UNDERLINE
         if n.session_id and n.status == DRAFT and n.meta.get("error"):
-            return tr("未发送 · ") + n.meta["error"][:40], theme.DANGER
-        base = {DRAFT: (tr("草稿 · 回车发送"), ACCENT), PENDING: (tr("连接中…"), UNDERLINE),
-                STREAMING: (tr("回答中…"), UNDERLINE), ERROR: (tr("出错"), theme.DANGER),
+            return tr("canvas.not_sent_2") + n.meta["error"][:40], theme.DANGER
+        base = {DRAFT: (tr("canvas.draft_enter_to_send"), ACCENT), PENDING: (tr("canvas.connecting_2"), UNDERLINE),
+                STREAMING: (tr("canvas.answering_3"), UNDERLINE), ERROR: (tr("canvas.error_2"), theme.DANGER),
                 DONE: (time.strftime("%m-%d %H:%M", time.localtime(n.created)), MUTED)}[n.status]
         if n.origin == "terminal" and n.status == DONE:
-            return tr("在终端里进行 · ") + base[0], MUTED
+            return tr("canvas.in_progress_in_the_terminal") + base[0], MUTED
         return base
 
     def update(self, *a):
@@ -1361,20 +1361,20 @@ class NodeItem(QGraphicsObject):
         pr = self._prompt_rect
         if self.prompt_elided and not self.prompt_full:
             p.setFont(_font(11, True))
-            tw = p.fontMetrics().horizontalAdvance(tr("全文")) + 10
+            tw = p.fontMetrics().horizontalAdvance(tr("canvas.full_text")) + 10
             self._paint_prompt(p, PROMPT_LINES, last_w=pr.width() - tw)
             ly = pr.top() + self._prompt_p.line_top(PROMPT_LINES - 1)
             p.setFont(_font(11, True))
             p.setPen(ACCENT)
             p.drawText(QRectF(pr.right() - tw, ly, tw, self._prompt_p.first_line_h()),
-                       Qt.AlignVCenter | Qt.AlignRight, tr("全文"))
+                       Qt.AlignVCenter | Qt.AlignRight, tr("canvas.full_text"))
         else:
             self._paint_prompt(p)
             if self.prompt_elided:
                 p.setFont(_font(11, True))
                 p.setPen(ACCENT)
                 p.drawText(QRectF(pr.left(), pr.bottom() - 18, pr.width(), 18),
-                           Qt.AlignVCenter | Qt.AlignRight, tr("收起"))
+                           Qt.AlignVCenter | Qt.AlignRight, tr("canvas.collapse"))
         # 缩略图
         for i, r in self._thumb_rects:
             self._paint_thumb(p, i, r)
@@ -1407,15 +1407,15 @@ class NodeItem(QGraphicsObject):
                 p.setPen(MUTED)
                 p.setFont(_font(12))
                 p.drawText(QRectF(ar.left(), ar.top() + 22, ar.width(), STEP_H), Qt.AlignVCenter,
-                           tr("还没有可显示的步骤（Agent 在思考，或者记录还没写到）"))
+                           tr("canvas.steps_show_yet_agent_thinking"))
         elif n.status == PENDING or (n.status == STREAMING and not n.answer) or not n.answer:
             label, col = self._status()
             p.setPen(UNDERLINE if n.status in (PENDING, STREAMING) else MUTED)
             p.setFont(_font(13))
             dots = "·" * (1 + int(time.time() * 3) % 3)
-            txt = (tr("思考中 ") + dots) if not n.session_id else (label.rstrip("…") + " " + dots)
+            txt = (tr("canvas.thinking") + dots) if not n.session_id else (label.rstrip("…") + " " + dots)
             if n.status not in (PENDING, STREAMING):
-                txt = tr("（没有回答）")
+                txt = tr("canvas.no_answer")
             p.drawText(QRectF(ar.left(), ar.top(), ar.width(), 22), Qt.AlignVCenter, txt)
         else:
             m = self._answer_margin()
@@ -1511,7 +1511,7 @@ class NodeItem(QGraphicsObject):
         busy = self.c.sessions is not None and self.c.sessions.busy(ses.id)
         st = state_message(ses.state, ses.state_detail if ses.state not in ("idle", "busy") else "")
         if busy and ses.state not in ("approval",):
-            st = tr("等待这一轮的回答…")
+            st = tr("canvas.waiting_turn_s_answer")
         p.drawText(QRectF(PAD + 18, y, b.width() - 2 * PAD - 18, 20), Qt.AlignVCenter,
                    p.fontMetrics().elidedText(st, Qt.ElideRight, int(b.width() - 2 * PAD - 18)))
         p.setPen(MUTED)
@@ -1519,12 +1519,12 @@ class NodeItem(QGraphicsObject):
         tgt = f"{ses.backend} · {ses.target} · {ses.pane_id}" + (f" · -L {ses.socket}" if ses.socket else "")
         p.drawText(QRectF(PAD, y + 24, b.width() - 2 * PAD, 18), Qt.AlignVCenter,
                    p.fontMetrics().elidedText(tgt, Qt.ElideRight, int(b.width() - 2 * PAD)))
-        wd = ses.workdir or tr("（工作目录未知）")
+        wd = ses.workdir or tr("canvas.working_folder_unknown")
         p.drawText(QRectF(PAD, y + 42, b.width() - 2 * PAD, 18), Qt.AlignVCenter,
                    p.fontMetrics().elidedText(wd, Qt.ElideMiddle, int(b.width() - 2 * PAD)))
-        hint = tr("T 打开终端 · S 同步 · 会话是一条链，只在末尾接着问")
+        hint = tr("canvas.t_open_terminal_s_sync")
         if ses.attached_turns and not self.c.store.children(self.node.id):
-            hint = tr("接入时终端里已有 {n} 轮（不导入）· T 打开终端").format(n=ses.attached_turns)
+            hint = tr("canvas.terminal_already_had_turns_attached").format(n=ses.attached_turns)
         p.drawText(QRectF(PAD, y + 62, b.width() - 2 * PAD, 18), Qt.AlignVCenter,
                    p.fontMetrics().elidedText(hint, Qt.ElideRight, int(b.width() - 2 * PAD)))
         self._paint_actions(p)
@@ -1568,7 +1568,7 @@ class NodeItem(QGraphicsObject):
         p.setPen(Qt.NoPen)
         p.setBrush(ACCENT)
         p.drawRoundedRect(box, 12, 12)
-        ic = "image" if self.node.status == DRAFT or tr("草稿") in txt else ("terminal" if self.node.session_id
+        ic = "image" if self.node.status == DRAFT or tr("canvas.draft") in txt else ("terminal" if self.node.session_id
                                                                          else "branch")
         draw_icon(p, ic, QRectF(8, -26, 16, 16), theme.ON_ACCENT)
         p.setPen(theme.ON_ACCENT)
@@ -1698,7 +1698,7 @@ class NodeItem(QGraphicsObject):
         if ti != self.hot_thumb:
             self.hot_thumb = ti
             self.update()
-        tip = tr("点击放大") if th else (self._corner_tip() if self._corner_rect.contains(pos) else "")
+        tip = tr("canvas.click_to_enlarge") if th else (self._corner_tip() if self._corner_rect.contains(pos) else "")
         if tip != self.toolTip():
             self.setToolTip(tip)
         self._scrub(pos)
@@ -1943,38 +1943,36 @@ class ForkDialog(theme.Dialog):
     """顺便问 / 分叉一问。records 不为空时先选一段本机对话（不需要终端）。
     版式：标题行（右侧是读取进度 / 会话名）→ 对话列表（两行：最后一问 / 目录 · Agent · 时间 · 轮数）→ 问题
     → 底行：方式（只对 Claude）+「问」「取消」。Ctrl+Enter = 问。"""
-    MODES = (("btw", "顺便问 · 快，不用工具", "Claude 原生 /btw：只凭这段对话的上下文回答，不读文件；"
-                                            "不会写进那段对话"),
-             ("fork", "完整分叉 · 能读文件，慢一些", "带着这段对话的全部上下文另起一个一次性会话，"
-                                                 "可以读文件、跑只读命令；原对话不受影响"))
+    MODES = (("btw", "canvas.side_question_fast_no_tools", "canvas.claude_native_btw_answers_conversation"),
+             ("fork", "canvas.full_fork_read_files_slower", "canvas.starts_one_off_session_full"))
 
     def __init__(self, parent, provider: str, title: str, records=()):
         """records=None：从本机记录选，列表由 add_record 逐条填（边读边显示），读完调 loaded。"""
         super().__init__(parent)
         self.setObjectName("sdd-fork-dialog")
-        self.setWindowTitle(tr("顺便问一句"))
+        self.setWindowTitle(tr("canvas.quick_side_question"))
         theme.styled(self, "dialog")
         pick = records is None or bool(records)
         self.records = []
-        lay = self.chrome(tr("顺便问一句"))
+        lay = self.chrome(tr("canvas.quick_side_question"))
         self.list = None
         self.status = None
         self.filter = None
         if pick:
-            self.status = QLabel(tr("正在读取…") if records is None else "")
+            self.status = QLabel(tr("canvas.reading") if records is None else "")
             self.status.setObjectName("sdd-fork-status")
             self.status.setProperty("role", "meta")
             self.head_row.insertWidget(1, self.status)
             self.filter = QLineEdit()
             self.filter.setObjectName("sdd-fork-filter")
-            self.filter.setPlaceholderText(tr("筛选：目录、最后一问、Claude / Codex 或 id 开头"))
-            self.filter.setAccessibleName(tr("筛选对话"))
+            self.filter.setPlaceholderText(tr("canvas.filter_folder_last_question_claude"))
+            self.filter.setAccessibleName(tr("canvas.filter_conversations"))
             self.filter.setClearButtonEnabled(True)
             self.filter.textChanged.connect(lambda _t: self._apply_filter())
             lay.addWidget(self.filter)
             self.list = QListWidget()
             self.list.setObjectName("sdd-fork-records")
-            self.list.setAccessibleName(tr("本机的 Agent 对话"))
+            self.list.setAccessibleName(tr("canvas.agent_conversations_on_this_machine"))
             self.list.setItemDelegate(theme.ListItemDelegate(self.list))
             self.list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
             self.list.setMouseTracking(True)
@@ -1985,19 +1983,18 @@ class ForkDialog(theme.Dialog):
             ctx = QLabel(title)
             ctx.setObjectName("sdd-fork-session")
             ctx.setProperty("role", "meta")
-            ctx.setToolTip(tr("带着这段对话到现在为止的全部上下文，在后台单独回答这一问。\n"
-                           "终端里的对话不受影响；只有一个回答，不能接着问。"))
+            ctx.setToolTip(tr("canvas.answers_one_question_background_full"))
             self.head_row.insertWidget(1, ctx)
             self.setMinimumWidth(520)
         self.provider = provider
         self.edit = QPlainTextEdit()
         self.edit.setObjectName("sdd-fork-question")
-        self.edit.setPlaceholderText(tr("要问的问题"))
+        self.edit.setPlaceholderText(tr("canvas.question_to_ask"))
         self.edit.setMinimumHeight(96)
         lay.addWidget(self.edit, 1 if not pick else 0)
         self.mode_box = QComboBox()
         self.mode_box.setObjectName("sdd-fork-mode")
-        self.mode_box.setAccessibleName(tr("方式"))
+        self.mode_box.setAccessibleName(tr("canvas.mode"))
         self.mode_box.setSizeAdjustPolicy(QComboBox.AdjustToContents)
         for i, (key, text, tip) in enumerate(self.MODES):
             self.mode_box.addItem(tr(text), key)
@@ -2005,7 +2002,7 @@ class ForkDialog(theme.Dialog):
         self.mode_box.currentIndexChanged.connect(
             lambda i: self.mode_box.setToolTip(self.mode_box.itemData(i, Qt.ToolTipRole) or ""))
         self.mode_box.setToolTip(tr(self.MODES[0][2]))
-        self.mode_label = QLabel(tr("方式"))
+        self.mode_label = QLabel(tr("canvas.mode"))
         self.mode_label.setProperty("role", "muted")
         self.mode_label.setBuddy(self.mode_box)
         row = QHBoxLayout()
@@ -2014,10 +2011,10 @@ class ForkDialog(theme.Dialog):
         row.addWidget(self.mode_box)
         row.addStretch(1)
         bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
-        bb.button(QDialogButtonBox.Ok).setText(tr("问"))
+        bb.button(QDialogButtonBox.Ok).setText(tr("canvas.ask"))
         bb.button(QDialogButtonBox.Ok).setDefault(True)          # 主按钮：强调色
         bb.button(QDialogButtonBox.Ok).setToolTip("Ctrl+Enter")
-        bb.button(QDialogButtonBox.Cancel).setText(tr("取消"))
+        bb.button(QDialogButtonBox.Cancel).setText(tr("canvas.cancel"))
         bb.accepted.connect(self.accept)
         bb.rejected.connect(self.reject)
         row.addWidget(bb)
@@ -2043,9 +2040,9 @@ class ForkDialog(theme.Dialog):
         self.records.append(r)
         where = os.path.basename((r.cwd or "").rstrip("\\/")) or r.cwd or "?"
         label = "Claude" if r.provider == "claude" else "Codex"
-        turns = tr("{n} 轮").format(n=r.turns) if r.turns >= 0 else tr("较长的对话")
+        turns = tr("canvas.turns").format(n=r.turns) if r.turns >= 0 else tr("canvas.long_conversation")
         meta = f"{where} · {label} · {_t.strftime('%m-%d %H:%M', _t.localtime(r.mtime))} · {turns}"
-        last = " ".join((r.last or "").split()) or tr("（没有提问）")
+        last = " ".join((r.last or "").split()) or tr("canvas.no_prompt")
         it = QListWidgetItem(f"{meta} · {last}", self.list)
         it.setData(theme.ListItemDelegate.PRIMARY, last)
         it.setData(theme.ListItemDelegate.META, meta)
@@ -2055,7 +2052,7 @@ class ForkDialog(theme.Dialog):
         if self.list.currentRow() < 0 and not hide:
             self.list.setCurrentRow(self.list.count() - 1)
         if self.status is not None:
-            self.status.setText(tr("正在读取…（{n} 段）").format(n=len(self.records)))
+            self.status.setText(tr("canvas.reading_conversations").format(n=len(self.records)))
             self.status.setProperty("summary", True)
         self._sync_ok()
 
@@ -2078,9 +2075,9 @@ class ForkDialog(theme.Dialog):
             first = next((i for i in range(self.list.count()) if not self.list.isRowHidden(i)), -1)
             self.list.setCurrentRow(first)
         if self.filter.text().strip() and self.status is not None and self.status.property("summary"):
-            self.status.setText(tr("共 {n} 段 · 筛出 {shown} 段").format(n=len(self.records), shown=shown))
+            self.status.setText(tr("canvas.conversations_shown").format(n=len(self.records), shown=shown))
         elif self.status is not None and self.status.property("summary"):
-            self.status.setText(tr("共 {n} 段").format(n=len(self.records)))
+            self.status.setText(tr("canvas.conversations").format(n=len(self.records)))
         self._sync_ok()
 
     def loaded(self, n: int, error: str = ""):
@@ -2091,12 +2088,12 @@ class ForkDialog(theme.Dialog):
         self.status.style().polish(self.status)
         self.status.setProperty("summary", False)
         if error:
-            self.status.setText(tr("读取失败：{error}").format(error=error))
+            self.status.setText(tr("canvas.could_not_read").format(error=error))
             self.status.setToolTip(error)
         elif not self.records:
-            self.status.setText(tr("没有找到 Claude Code / Codex 对话"))
+            self.status.setText(tr("canvas.claude_code_codex_conversations_found"))
         else:
-            self.status.setText(tr("共 {n} 段").format(n=len(self.records)))
+            self.status.setText(tr("canvas.conversations").format(n=len(self.records)))
             self.status.setProperty("summary", True)
             self._apply_filter()
 
@@ -2152,7 +2149,7 @@ class Preview(QGraphicsObject):
         inner = self.W - 2 * PAD
         self._meta = it._corner()
         self._qp = _Para()
-        self._qp.set((n.prompt or tr("（只有图）"))[:600], _font(13, True), inner,
+        self._qp.set((n.prompt or tr("ai.image_only"))[:600], _font(13, True), inner,
                      inner - _corner_width(self._meta) - CORNER_GAP)
         self._a.setDefaultFont(_font(12))
         ans = _plain(n.answer)[:700] if n.answer else ""
@@ -2997,7 +2994,7 @@ class View(QGraphicsView):
             p.setBrush(ACCENT)
             p.drawPolygon(QPolygonF(pts))
         sp = math.hypot(self.travel_velocity().x(), self.travel_velocity().y())
-        txt = tr("游览 · {speed} px/s · 松开停止").format(speed=int(sp))
+        txt = tr("canvas.panning_px_s_release_stop").format(speed=int(sp))
         p.setFont(_font(12, True))
         tw = p.fontMetrics().horizontalAdvance(txt) + 16
         box = QRectF(c.x() + 14, c.y() + 10, tw, 22)
@@ -3169,7 +3166,7 @@ class Composer(QWidget):
     def __init__(self, parent, presets):
         super().__init__(parent)
         self.setObjectName("panel")
-        self.setAccessibleName(tr("提问输入区"))
+        self.setAccessibleName(tr("canvas.prompt_input"))
         self.setAttribute(Qt.WA_StyledBackground)
         theme.styled(self)
         lay = QVBoxLayout(self)
@@ -3185,19 +3182,19 @@ class Composer(QWidget):
         self.label.setProperty("role", "muted")
         self.label.setMinimumWidth(40)
         top.addWidget(self.label, 1)
-        self.b_undo = IconButton("sdd-composer-undo", "undo", tr("撤销一笔"), tr("也可以右键图片"), "Ctrl+Z",
+        self.b_undo = IconButton("sdd-composer-undo", "undo", tr("canvas.undo_one_stroke"), tr("canvas.you_also_right_click_image"), "Ctrl+Z",
                                  size=28, icon_px=16)
         self.b_undo.clicked.connect(lambda: self.parent().undo_stroke())
         top.addWidget(self.b_undo)
-        self.b_read = IconButton("sdd-composer-read", "read", tr("划线读图"), tr("标出图里可能看不懂的词，不新增节点"), "Alt+R",
-                                 text=tr("读图"), size=28, icon_px=16)
+        self.b_read = IconButton("sdd-composer-read", "read", tr("canvas.read_image"), tr("canvas.underline_words_may_hard_understand"), "Alt+R",
+                                 text=tr("canvas.read"), size=28, icon_px=16)
         self.b_read.clicked.connect(self.read.emit)
         top.addWidget(self.b_read)
         lay.addLayout(top)
         self.edit = QPlainTextEdit()
         self.edit.setObjectName("sdd-composer-input")
-        self.edit.setAccessibleName(tr("问题输入框"))
-        self.edit.setPlaceholderText(tr("输入问题"))
+        self.edit.setAccessibleName(tr("canvas.question_input"))
+        self.edit.setPlaceholderText(tr("canvas.type_a_question"))
         self.edit.setFixedHeight(50)
         self.edit.setTabChangesFocus(True)       # Tab 走到预设和发送键，而不是插入制表符
         self.edit.installEventFilter(self)
@@ -3205,12 +3202,12 @@ class Composer(QWidget):
         row = QHBoxLayout()
         row.setSpacing(8)
         row.addWidget(self.edit, 1)
-        self.b_send = IconButton("sdd-composer-send", "send", tr("发送"), tr("Shift+回车换行"), "Enter",
-                                 text=tr("发送"), primary=True, size=30, icon_px=16)
+        self.b_send = IconButton("sdd-composer-send", "send", tr("canvas.send"), tr("canvas.shift_enter_new_line"), "Enter",
+                                 text=tr("canvas.send"), primary=True, size=30, icon_px=16)
         self.b_send.clicked.connect(lambda: self._send(self.edit.toPlainText()))
         # 0.6.6：Agent 正在答的时候——回车 = 排队（答完自动发），插话 = 现在就送进去（只在 tmux 上可用）
-        self.b_steer = IconButton("sdd-composer-steer", "ask", tr("插话"), tr("Agent 答完之前把这句送进去"), "Ctrl+Enter",
-                                  text=tr("插话"), size=30, icon_px=16)
+        self.b_steer = IconButton("sdd-composer-steer", "ask", tr("canvas.interject"), tr("canvas.deliver_before_agent_finishes"), "Ctrl+Enter",
+                                  text=tr("canvas.interject"), size=30, icon_px=16)
         self.b_steer.clicked.connect(lambda: self._steer(self.edit.toPlainText()))
         self.b_steer.hide()
         self.steering = False            # 现在是不是"Agent 在答"的状态（Ctrl+回车才有意义）
@@ -3233,15 +3230,15 @@ class Composer(QWidget):
         leaf = QHBoxLayout(self.leaf_box)
         leaf.setContentsMargins(0, 0, 0, 0)
         leaf.setSpacing(6)
-        self.b_tail = IconButton("sdd-composer-to-tail", "ask", tr("到会话末尾接着问"), tr("回到原来那段会话的末尾提问"), "",
-                                 text=tr("到会话末尾接着问"), size=28, icon_px=16)
+        self.b_tail = IconButton("sdd-composer-to-tail", "ask", tr("canvas.continue_end_session"), tr("canvas.ask_end_original_conversation"), "",
+                                 text=tr("canvas.continue_end_session"), size=28, icon_px=16)
         self.b_tail.clicked.connect(self.to_tail.emit)
         leaf.addWidget(self.b_tail)
-        self.b_stop = IconButton("sdd-composer-stop-leaf", "stop", tr("停止"), "", "", text=tr("停止"), size=28, icon_px=16)
+        self.b_stop = IconButton("sdd-composer-stop-leaf", "stop", tr("canvas.stop"), "", "", text=tr("canvas.stop"), size=28, icon_px=16)
         self.b_stop.clicked.connect(self.stop_leaf.emit)
         leaf.addWidget(self.b_stop)
-        self.b_reask = IconButton("sdd-composer-reask", "retry", tr("再问一次"), tr("同样的问题，新的一片叶子"), "",
-                                  text=tr("再问一次"), primary=True, size=28, icon_px=16)
+        self.b_reask = IconButton("sdd-composer-reask", "retry", tr("canvas.ask_again"), tr("canvas.same_question_a_new_leaf"), "",
+                                  text=tr("canvas.ask_again"), primary=True, size=28, icon_px=16)
         self.b_reask.clicked.connect(self.reask.emit)
         leaf.addWidget(self.b_reask)
         top.addWidget(self.leaf_box)
@@ -3262,18 +3259,19 @@ class Composer(QWidget):
             if w:
                 w.deleteLater()
         self.presets = list(presets[:self.PRESET_MAX])
-        for i, t in enumerate(self.presets):
+        for i, key in enumerate(self.presets):
+            t = tr(key)                     # presets are stored as catalog keys; show the current language
             short = t if len(t) <= self.CHIP_CHARS else t[:self.CHIP_CHARS - 1] + "…"
             b = QToolButton(self.chips_box)
             b.setText(short)
             b.setProperty("chip", True)
             b.setFont(_font(12))             # 样式表里的字号不一定作用到 QToolButton 上：直接设
             b.setObjectName(f"sdd-composer-preset-{i + 1}")
-            b.setAccessibleName(tr("预设提示词 {i}：{text}").format(i=i + 1, text=t))
-            b.setToolTip(tr("{text}（Alt+{i}）\n输入框里的字会附在后面一起发送").format(text=t, i=i + 1))
+            b.setAccessibleName(tr("canvas.preset_prompt").format(i=i + 1, text=t))
+            b.setToolTip(tr("canvas.alt_text_input_box_sent").format(text=t, i=i + 1))
             b.setFocusPolicy(Qt.StrongFocus)
             b.setCursor(Qt.PointingHandCursor)
-            b.clicked.connect(lambda _=False, t=t: self._preset(t))
+            b.clicked.connect(lambda _=False, key=key: self._preset(key))
             self.chips.addWidget(b)
         self.chips_box.updateGeometry()
         # 键盘顺序：输入框 → 预设 1…n → 发送
@@ -3333,15 +3331,14 @@ class Composer(QWidget):
         self.steering = on
         self.b_steer.setVisible(on and not self.leaf)
         self.b_steer.setEnabled(on and not why_not)
-        self.b_steer.setToolTip(why_not or tr("Agent 答完之前把这句送进去（Ctrl+回车）\n"
-                                           "终端里只要冒出确认框、输入框里有字，就不按回车"))
+        self.b_steer.setToolTip(why_not or tr("canvas.deliver_before_agent_finishes_ctrl"))
         if queued:
-            self.edit.setPlaceholderText(tr("改这条排队的消息（回车保存）"))
+            self.edit.setPlaceholderText(tr("canvas.edit_queued_message_enter_save"))
         elif on:
-            self.edit.setPlaceholderText(tr("Agent 在答：回车 = 排队，答完自动发") +
-                                         ("" if why_not else tr("；Ctrl+回车 = 插话")))
+            self.edit.setPlaceholderText(tr("canvas.agent_answering_enter_queue_sent") +
+                                         ("" if why_not else tr("canvas.ctrl_enter_interject")))
         else:
-            self.edit.setPlaceholderText(tr("输入问题"))
+            self.edit.setPlaceholderText(tr("canvas.type_a_question"))
 
     def fit(self, max_w: int):
         """紧凑窗口：宽度随画布收窄；预设完整显示，放不下时折行，高度按折行后计算。
@@ -3372,7 +3369,7 @@ class Composer(QWidget):
                     if self.b_steer.isEnabled():
                         self._steer(self.edit.toPlainText())
                     else:
-                        self.parent().flash(tr("不能插话：{why}").format(why=self.b_steer.toolTip()))
+                        self.parent().flash(tr("canvas.cannot_interject").format(why=self.b_steer.toolTip()))
                     return True
                 self._send(self.edit.toPlainText())
                 return True
@@ -3413,7 +3410,7 @@ class HistoryPanel(QWidget):
         self.setAttribute(Qt.WA_StyledBackground)
         theme.styled(self, "panel", lambda: f"QWidget#panel{{background: {theme.SURFACE_SOLID};}}"
                                             "QLineEdit#sdd-history-search { padding: 6px 6px; }")
-        self.setAccessibleName(tr("划线历史面板"))
+        self.setAccessibleName(tr("canvas.underline_history_panel"))
         lay = QVBoxLayout(self)
         lay.setContentsMargins(10, 8, 8, 10)
         head = QHBoxLayout()
@@ -3421,27 +3418,27 @@ class HistoryPanel(QWidget):
         ic = QLabel()
         ic.setPixmap(icon("history").pixmap(QSize(18, 18)))
         head.addWidget(ic)
-        t = QLabel(tr("划线历史"))
+        t = QLabel(tr("app.underline_history"))
         t.setProperty("role", "title")
         head.addWidget(t, 1)
-        self.b_close = IconButton("sdd-history-close", "close", tr("关闭划线历史"), "", "H", size=28, icon_px=16)
+        self.b_close = IconButton("sdd-history-close", "close", tr("canvas.close_underline_history"), "", "H", size=28, icon_px=16)
         self.b_close.clicked.connect(self.closed.emit)
         head.addWidget(self.b_close)
         lay.addLayout(head)
         lay.addSpacing(2)
         self.search = QLineEdit()
         self.search.setObjectName("sdd-history-search")
-        self.search.setAccessibleName(tr("搜索划线历史"))
-        self.search.setPlaceholderText(tr("搜索术语、解释、日期"))
-        self.search.setToolTip(tr("空格分隔 = 同时满足；日期如 11-25、2025-12"))
+        self.search.setAccessibleName(tr("canvas.search_underline_history"))
+        self.search.setPlaceholderText(tr("canvas.search_terms_explanations_dates"))
+        self.search.setToolTip(tr("canvas.space_separated_all_must_match"))
         self.search.setClearButtonEnabled(True)
         self.search.addAction(icon("search", theme.MUTED), QLineEdit.LeadingPosition)
         lay.addWidget(self.search)
         lay.addSpacing(2)
         self.list = QListWidget()
         self.list.setObjectName("sdd-history-list")
-        self.list.setAccessibleName(tr("划线历史列表"))
-        self.list.setToolTip(tr("点击：回看划线（不新增节点）\n右键：整图上画布"))
+        self.list.setAccessibleName(tr("canvas.underline_history_list"))
+        self.list.setToolTip(tr("canvas.click_review_underlines_adds_node"))
         self.list.setIconSize(QSize(self.THUMB_W, self.THUMB_H))
         self.list.setUniformItemSizes(True)
         self.list.setMouseTracking(True)
@@ -3500,9 +3497,9 @@ class HistoryPanel(QWidget):
     def _update_footer(self):
         n = len(self.matches)
         if n == 0:
-            msg = tr("无匹配") if self.search.text().strip() else tr("还没有划线")
+            msg = tr("canvas.no_matches") if self.search.text().strip() else tr("canvas.no_underlines_yet")
         else:
-            msg = tr("已显示 {shown} / {n} 条").format(shown=self.shown, n=n)      # 滚到底自动加载，不再写"向下滚动加载更多"
+            msg = tr("canvas.showing").format(shown=self.shown, n=n)      # 滚到底自动加载，不再写"向下滚动加载更多"
         self.footer.setText(msg)
 
     def _thumb(self, cid):
@@ -3526,7 +3523,7 @@ class HistoryPanel(QWidget):
         """今天只写时刻；今年写月-日；更早写全年份。"""
         lt, now = time.localtime(ts), time.localtime()
         if lt.tm_year == now.tm_year and lt.tm_yday == now.tm_yday:
-            return time.strftime(tr("今天 %H:%M"), lt)
+            return time.strftime(tr("canvas.today_h_m"), lt)
         if lt.tm_year == now.tm_year:
             return time.strftime("%m-%d %H:%M", lt)
         return time.strftime("%Y-%m-%d %H:%M", lt)
@@ -3541,25 +3538,25 @@ class HistoryPanel(QWidget):
         head = time.strftime("%Y-%m-%d %H:%M", time.localtime(g.created))
         pins = 0
         if missing:
-            head += tr("（图片缺失）")
+            head += tr("canvas.image_missing_2")
         else:
             pins = self.store.pin_count(g.capture_id)
             if pins:
-                head += tr(" · 已钉到画布 {n} 个").format(n=pins)     # 选择性钉住的结果，在历史里一眼可见
+                head += tr("canvas.pinned_to_canvas").format(n=pins)     # 选择性钉住的结果，在历史里一眼可见
         if uniq:
             body, warn = "、".join(uniq[:4]), False
         elif g.status == "pending":
-            body, warn = tr("分析中…"), False
+            body, warn = tr("canvas.analyzing"), False
         elif g.status in ("error", "cancelled"):
-            body, warn = (g.error or tr("失败")), g.status == "error"
+            body, warn = (g.error or tr("agents.failed")), g.status == "error"
         else:
-            body, warn = tr("没有划线"), False
+            body, warn = tr("canvas.no_underlines"), False
         txt = head + "\n" + body                        # 纯文本：无障碍名 / 提示 / 测试都用它
         it = QListWidgetItem(txt)
         it.setData(Qt.UserRole, g.id)
         it.setToolTip(txt if len(uniq) <= 4 else head + "\n" + "、".join(uniq[:12]))
         it.setData(self.INFO_ROLE, {"terms": body, "when": self._when(g.created), "pins": pins,
-                                    "note": tr("图片缺失") if missing else "", "warn": warn,
+                                    "note": tr("canvas.image_missing") if missing else "", "warn": warn,
                                     "dim": not uniq})
         if missing:
             it.setFlags(it.flags() & ~Qt.ItemIsEnabled)
@@ -3671,8 +3668,8 @@ class HistoryPanel(QWidget):
             return
         m = QMenu(self)
         m.setStyleSheet(theme.MENU_CSS)
-        a1 = m.addAction(icon("read"), tr("回看划线"))
-        a2 = m.addAction(icon("toCanvas"), tr("整图上画布"))
+        a1 = m.addAction(icon("read"), tr("canvas.review_underlines"))
+        a2 = m.addAction(icon("toCanvas"), tr("canvas.whole_image_to_canvas"))
         a = m.exec(self.list.viewport().mapToGlobal(pos))
         if a is a1:
             self.open_gloss.emit(g.id)
@@ -3697,7 +3694,7 @@ class Lightbox(QWidget):
         super().__init__(canvas)
         self.c = canvas
         self.setObjectName("sdd-lightbox")
-        self.setAccessibleName(tr("图片灯箱"))
+        self.setAccessibleName(tr("canvas.image_lightbox"))
         self.setFocusPolicy(Qt.StrongFocus)
         self.setMouseTracking(True)
         self.nid = None
@@ -3719,22 +3716,22 @@ class Lightbox(QWidget):
         h.setContentsMargins(6, 4, 6, 4)
         h.setSpacing(2)
         # 上一张 / 下一张：图标集里没有左右箭头，这里就地画一个 V 形（随主题重画）
-        self.b_prev = IconButton("sdd-lightbox-prev", "undo", tr("上一张"), "", "←", size=30, icon_px=16)
-        self.b_next = IconButton("sdd-lightbox-next", "send", tr("下一张"), "", "→", size=30, icon_px=16)
+        self.b_prev = IconButton("sdd-lightbox-prev", "undo", tr("canvas.previous"), "", "←", size=30, icon_px=16)
+        self.b_next = IconButton("sdd-lightbox-next", "send", tr("canvas.next"), "", "→", size=30, icon_px=16)
         for b, d in ((self.b_prev, -1), (self.b_next, 1)):
             b.refresh_icon = (lambda b=b, d=d: b.setIcon(self._chevron(d)))
             b.refresh_icon()
-        self.b_out = IconButton("sdd-lightbox-zoomout", "zoomout", tr("缩小"), "", "-", size=30, icon_px=16)
-        self.b_in = IconButton("sdd-lightbox-zoomin", "zoomin", tr("放大"), "", "+", size=30, icon_px=16)
-        self.b_fit = IconButton("sdd-lightbox-fit", "fit", tr("适应窗口"), tr("整张放进窗口，不超过原始大小"), "0",
-                                text=tr("适应"), size=30, icon_px=16, checkable=True)
-        self.b_actual = IconButton("sdd-lightbox-actual", "image", tr("原始分辨率"), tr("一个图像像素 = 一个屏幕像素"),
+        self.b_out = IconButton("sdd-lightbox-zoomout", "zoomout", tr("canvas.zoom_out"), "", "-", size=30, icon_px=16)
+        self.b_in = IconButton("sdd-lightbox-zoomin", "zoomin", tr("canvas.zoom_in"), "", "+", size=30, icon_px=16)
+        self.b_fit = IconButton("sdd-lightbox-fit", "fit", tr("canvas.fit_window"), tr("canvas.fit_whole_image_window_up"), "0",
+                                text=tr("canvas.fit"), size=30, icon_px=16, checkable=True)
+        self.b_actual = IconButton("sdd-lightbox-actual", "image", tr("canvas.original_resolution"), tr("canvas.one_image_pixel_one_screen"),
                                    "1", text="1:1", size=30, icon_px=16, checkable=True)
         self.info = QLabel()
         self.info.setObjectName("sdd-lightbox-info")
         self.info.setProperty("role", "muted")
         self.info.setAlignment(Qt.AlignCenter)
-        self.b_close = IconButton("sdd-lightbox-close", "close", tr("关闭灯箱"), "", "Esc", size=30, icon_px=16)
+        self.b_close = IconButton("sdd-lightbox-close", "close", tr("canvas.close_lightbox"), "", "Esc", size=30, icon_px=16)
         self.b_prev.clicked.connect(lambda: self.go(-1))
         self.b_next.clicked.connect(lambda: self.go(1))
         self.b_out.clicked.connect(lambda: self.zoom_by(1 / 1.25))
@@ -3749,8 +3746,8 @@ class Lightbox(QWidget):
         self.bar = bar
         self.slider = QSlider(Qt.Horizontal, self)
         self.slider.setObjectName("sdd-lightbox-frame")
-        self.slider.setAccessibleName(tr("录屏帧"))
-        self.slider.setToolTip(tr("拖动逐帧查看"))
+        self.slider.setAccessibleName(tr("canvas.recording_frame"))
+        self.slider.setToolTip(tr("canvas.drag_to_step_through_frames"))
         self.slider.valueChanged.connect(self._set_frame)
         theme.styled(self.slider)
         self.hide()
@@ -3880,7 +3877,7 @@ class Lightbox(QWidget):
         self.b_prev.setEnabled(self.index > 0)
         self.b_next.setEnabled(self.index < len(self.items) - 1)
         if pm.isNull():
-            self.info.setText(tr("图片缺失"))
+            self.info.setText(tr("canvas.image_missing"))
             self._fit_bar()
             return
         pct = round(self.scale * self.dpr() * 100)
@@ -4031,7 +4028,7 @@ class Lightbox(QWidget):
         pm = self.pm()
         if pm.isNull():
             p.setPen(INK)
-            p.drawText(self.rect(), Qt.AlignCenter, tr("图片缺失"))
+            p.drawText(self.rect(), Qt.AlignCenter, tr("canvas.image_missing"))
             return
         r = self._anim_rect if self._anim_rect is not None else self.image_rect()
         exact = self._anim_rect is None and self.at_actual()
@@ -4113,19 +4110,20 @@ class CanvasOverlay(QWidget):
     theme_chosen = Signal(str)              # 从画布菜单切换主题（App 负责应用并保存）
 
     # 用户可见的文字：工具条提示与"整理全部并重设形态"在两处菜单里共用
-    TIP_CAPTURE = "框选屏幕上的一块，图跟着鼠标回到画布"
-    TIP_RECORD = "框选后开始录屏，再按一次快捷键结束"
-    TIP_GLOSS = "框选一块，标出可能看不懂的词"
-    TIDY_SCALE = "整理全部并重设形态"
-    TIDY_SCALE_TIP = "手动设的圆点 / 词条 / 卡片 / 展开都回到自动"
-    LEAF_NO_FOLLOWUP = "一次性提问不能接着问：到会话末尾问，或者再问一次"
+    # Tooltips and the one-off-leaf notice: catalog keys, translated where they are shown.
+    TIP_CAPTURE = "canvas.select_area_screen_image_follows"
+    TIP_RECORD = "canvas.select_area_start_recording_press"
+    TIP_GLOSS = "canvas.select_area_underline_words_may"
+    TIDY_SCALE = "canvas.tidy_everything_and_reset_forms"
+    TIDY_SCALE_TIP = "canvas.manually_set_dot_pill_card"
+    LEAF_NO_FOLLOWUP = "canvas.one_off_question_cannot_followed"
 
     def __init__(self, store, settings, client_fn):
         super().__init__(None, Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
         self.setAttribute(Qt.WA_TranslucentBackground)
-        self.setWindowTitle(tr("说的道理"))
+        self.setWindowTitle(tr("app.shuodedaoli"))
         self.setObjectName("sdd-canvas")
-        self.setAccessibleName(tr("说的道理画布"))
+        self.setAccessibleName(tr("canvas.shuodedaoli_canvas"))
         self.store = store
         self.settings = settings
         self.client_fn = client_fn
@@ -4202,49 +4200,49 @@ class CanvasOverlay(QWidget):
         右边是模型状态（短名 + 状态点，完整说明在提示里）、设置、隐藏。"""
         w = QWidget(self)
         w.setObjectName("panel")
-        w.setAccessibleName(tr("画布工具条"))
+        w.setAccessibleName(tr("canvas.canvas_toolbar"))
         w.setAttribute(Qt.WA_StyledBackground)
         theme.styled(w)
         h = QHBoxLayout(w)
         h.setContentsMargins(6, 4, 6, 4)
         h.setSpacing(2)
         s = self.settings
-        self.b_capture = IconButton("sdd-canvas-capture", "capture", tr("截图提问"), tr(self.TIP_CAPTURE), s.hotkey_capture)
+        self.b_capture = IconButton("sdd-canvas-capture", "capture", tr("app.ask_with_screenshot"), tr(self.TIP_CAPTURE), s.hotkey_capture)
         self.b_capture.clicked.connect(lambda: self.request_capture.emit("capture"))
-        self.b_record = IconButton("sdd-canvas-record", "record", tr("录屏提问"), tr(self.TIP_RECORD), s.hotkey_record)
+        self.b_record = IconButton("sdd-canvas-record", "record", tr("canvas.ask_with_recording"), tr(self.TIP_RECORD), s.hotkey_record)
         self.b_record.clicked.connect(lambda: self.request_capture.emit("record"))
-        self.b_read = IconButton("sdd-canvas-readscreen", "read", tr("划线读屏"), tr(self.TIP_GLOSS), s.hotkey_gloss)
+        self.b_read = IconButton("sdd-canvas-readscreen", "read", tr("app.read_screen"), tr(self.TIP_GLOSS), s.hotkey_gloss)
         self.b_read.clicked.connect(lambda: self.request_capture.emit("gloss"))
-        b_hist = IconButton("sdd-canvas-history", "history", tr("划线历史"), "", "H", checkable=True)
+        b_hist = IconButton("sdd-canvas-history", "history", tr("app.underline_history"), "", "H", checkable=True)
         b_hist.toggled.connect(self.toggle_history)
         self.b_hist = b_hist
-        self.b_fit = IconButton("sdd-canvas-fit", "fit", tr("全景"), tr("显示全部节点"), "F")
+        self.b_fit = IconButton("sdd-canvas-fit", "fit", tr("canvas.overview"), tr("canvas.show_all_nodes"), "F")
         self.b_fit.clicked.connect(self.fit_all)
-        self.b_mid = IconButton("sdd-canvas-middle", "mouse", tr("中键截图模式"),
-                                tr("开启后，任何地方按住中键拖动 = 截图；单击中键不受影响"), checkable=True)
+        self.b_mid = IconButton("sdd-canvas-middle", "mouse", tr("canvas.middle_button_screenshot_mode"),
+                                tr("canvas.holding_middle_button_dragging_anywhere"), checkable=True)
         self.b_mid.setChecked(s.middle_drag)
         self.b_mid.toggled.connect(self.toggle_middle.emit)
-        self.b_tidy = IconButton("sdd-canvas-tidy", "tidy", tr("一键整理"), tr("Ctrl+Z 撤销"))
+        self.b_tidy = IconButton("sdd-canvas-tidy", "tidy", tr("canvas.tidy_up"), tr("canvas.ctrl_z_to_undo_2"))
         self.b_tidy.setPopupMode(QToolButton.InstantPopup)
         self.tidy_menu = QMenu(self.b_tidy)
         self.tidy_menu.setToolTipsVisible(True)
         theme.styled(self.tidy_menu, "menu")
         self.act_tidy = {}
-        for key, label, sc in (("component", tr("整理这一块"), "L"),
-                               ("all", tr("整理全部"), "Shift+L"),
+        for key, label, sc in (("component", tr("canvas.tidy_this_group"), "L"),
+                               ("all", tr("canvas.tidy_all"), "Shift+L"),
                                ("scale", self.TIDY_SCALE, "Ctrl+Shift+L")):
             a = self.tidy_menu.addAction(icon("tidy"), f"{label}\t{sc}")
             a.setObjectName(f"sdd-tidy-{key}")
             a.triggered.connect(lambda _=False, k=key: self.tidy(k))
             self.act_tidy[key] = a
-        self.act_tidy["component"].setToolTip(tr("选中节点所在的那一块"))
+        self.act_tidy["component"].setToolTip(tr("canvas.group_around_selected_node"))
         self.act_tidy["scale"].setToolTip(tr(self.TIDY_SCALE_TIP))
         self.tidy_menu.aboutToShow.connect(
             lambda: self.act_tidy["component"].setEnabled(bool(self.selected_id or self.active_id)))
         self.b_tidy.setMenu(self.tidy_menu)
         self.b_tidy.setStyleSheet("QToolButton::menu-indicator { image: none; width: 0; }")
-        self.b_session = IconButton("sdd-canvas-session", "terminal", tr("Agent 会话"),
-                                    tr("新建或接入 tmux / psmux 里的 Claude Code、Codex"))
+        self.b_session = IconButton("sdd-canvas-session", "terminal", tr("canvas.agent_session"),
+                                    tr("canvas.create_attach_claude_code_codex"))
         self.b_session.clicked.connect(lambda: self.request_session_at(None))
         self.provider_label = QToolButton()
         self.provider_label.setObjectName("sdd-canvas-provider")
@@ -4253,9 +4251,9 @@ class CanvasOverlay(QWidget):
         self.provider_label.setFocusPolicy(Qt.StrongFocus)
         self.provider_label.setCursor(Qt.PointingHandCursor)
         self.provider_label.clicked.connect(self.request_settings.emit)
-        self.b_settings = IconButton("sdd-canvas-settings", "settings", tr("设置"))
+        self.b_settings = IconButton("sdd-canvas-settings", "settings", tr("canvas.settings"))
         self.b_settings.clicked.connect(self.request_settings.emit)
-        self.b_close = IconButton("sdd-canvas-close", "close", tr("隐藏画布"), "", "Esc")
+        self.b_close = IconButton("sdd-canvas-close", "close", tr("canvas.hide_canvas"), "", "Esc")
         self.b_close.clicked.connect(lambda: self.hide_canvas(animate=True))
         for x in (self.b_capture, self.b_record, self.b_read, self.b_session, _sep(), b_hist, self.b_fit,
                   self.b_tidy, self.b_mid, _sep(), self.provider_label, self.b_settings, self.b_close):
@@ -4271,14 +4269,14 @@ class CanvasOverlay(QWidget):
             short = {"claude-cli": "Claude CLI", "codex-cli": "Codex CLI"}[p]
             full = info.label() if info else p
             if self.settings.provider != p:
-                full += tr(" · 自动选择")
+                full += tr("canvas.auto_selected")
             level = "ok" if info is not None and info.usable else "err"
         elif p == "auto":
-            short, full, level = tr("检测中"), tr("正在检测本机 Claude/Codex CLI…"), "warn"
+            short, full, level = tr("canvas.detecting"), tr("canvas.detecting_local_claude_codex_cli"), "warn"
         elif p == "mock":
-            short, full, level = tr("演示"), tr("离线演示模式 · 无 Key、未检测到已登录的 CLI，回答是假的"), "warn"
+            short, full, level = tr("canvas.demo"), tr("canvas.offline_demo_key_logged_cli"), "warn"
         else:
-            short = {"anthropic": "Claude API", "openai": tr("OpenAI 兼容")}.get(p, p)
+            short = {"anthropic": "Claude API", "openai": tr("canvas.openai_compatible")}.get(p, p)
             full = f"{short} · {self.settings.chat_model}"
             level = "ok" if self.settings.key_for(p) or p == "openai" else "err"
         return short, full, level
@@ -4289,8 +4287,8 @@ class CanvasOverlay(QWidget):
         b = self.provider_label
         b.setIcon(status_dot(col))
         b.setText(short)
-        b.setToolTip(tr("{full}\n点击打开设置").format(full=full))
-        b.setAccessibleName(tr("模型状态：{short}").format(short=short))
+        b.setToolTip(tr("canvas.click_to_open_settings").format(full=full))
+        b.setAccessibleName(tr("canvas.model_status").format(short=short))
         b.setAccessibleDescription(full)
         b.setProperty("level", level)
         self._place_toolbar()
@@ -4299,9 +4297,9 @@ class CanvasOverlay(QWidget):
         """设置里改了快捷键后，工具条提示跟着变。"""
         from .icons import tooltip
         s = self.settings
-        self.b_capture.setToolTip(tooltip(tr("截图提问"), tr(self.TIP_CAPTURE), s.hotkey_capture))
-        self.b_record.setToolTip(tooltip(tr("录屏提问"), tr(self.TIP_RECORD), s.hotkey_record))
-        self.b_read.setToolTip(tooltip(tr("划线读屏"), tr(self.TIP_GLOSS), s.hotkey_gloss))
+        self.b_capture.setToolTip(tooltip(tr("app.ask_with_screenshot"), tr(self.TIP_CAPTURE), s.hotkey_capture))
+        self.b_record.setToolTip(tooltip(tr("canvas.ask_with_recording"), tr(self.TIP_RECORD), s.hotkey_record))
+        self.b_read.setToolTip(tooltip(tr("app.read_screen"), tr(self.TIP_GLOSS), s.hotkey_gloss))
         self._update_hint()
 
     def _place_toolbar(self):
@@ -4563,18 +4561,18 @@ class CanvasOverlay(QWidget):
     def _update_hint(self):
         """底部一行：只在有事要说时出现（游览、拿着图、刚做完的操作、多选、空画布），每次一句短话。"""
         if self.view.travel is not None and self.view.travel["active"]:
-            self.hint.setText(tr("箭头越长走得越快  ·  松开即停"))
+            self.hint.setText(tr("canvas.longer_arrow_faster_release_stop"))
         elif self.carry is not None:
             tgt = self.carry.get("target")
-            now = tr("放下 = {where}").format(where=tgt.drop_label()) if tgt is not None else tr("放下 = 新话题")
-            self.hint.setText(tr("{now}  ·  右键 / Esc 取消").format(now=now))
+            now = tr("canvas.drop").format(where=tgt.drop_label()) if tgt is not None else tr("canvas.drop_new_topic")
+            self.hint.setText(tr("canvas.right_click_esc_to_cancel").format(now=now))
         elif self._flash_text:
             self.hint.setText(self._flash_text)
         elif self.picked:
-            self.hint.setText(tr("已选 {n} 个  ·  L 整理  ·  0–4 改形态  ·  Esc 取消选择").format(n=len(self.picked)))
+            self.hint.setText(tr("canvas.selected_l_tidy_0_4").format(n=len(self.picked)))
         elif not self.store.nodes:
             s = self.settings
-            keys = ((s.hotkey_capture, tr("截图提问")), (s.hotkey_record, tr("录屏提问")), (s.hotkey_gloss, tr("划线读屏")))
+            keys = ((s.hotkey_capture, tr("app.ask_with_screenshot")), (s.hotkey_record, tr("canvas.ask_with_recording")), (s.hotkey_gloss, tr("app.read_screen")))
             self.hint.setText("  ·  ".join(f"{k} {name}" for k, name in keys if k))
         else:
             self.hint.setText("")
@@ -4782,38 +4780,38 @@ class CanvasOverlay(QWidget):
             from .sessions import state_message
             tail = self.store.session_tail(ses.id)
             busy = self.sessions is not None and self.sessions.busy(ses.id)
-            after = tr("「{what}」后").format(what=_plain(tail.prompt)[:12] or tr("会话开头"))
-            where = tr("接在末尾") if tail is n else tr("接在末尾{after}").format(after=after)
-            st = tr("上一轮还在等回答") if busy else state_message(ses.state)
+            after = tr("canvas.after").format(what=_plain(tail.prompt)[:12] or tr("canvas.conversation_start"))
+            where = tr("canvas.continue_at_the_end") if tail is n else tr("canvas.continue_at_the_end_2").format(after=after)
+            st = tr("canvas.previous_turn_still_waiting_answer") if busy else state_message(ses.state)
             err = n.meta.get("error") if n.status == DRAFT else ""
-            tip = f"{ses.provider_label} · {ses.session} · {where} · {st}" + (tr(" · 上次未发送：{err}").format(err=err) if err else "")
+            tip = f"{ses.provider_label} · {ses.session} · {where} · {st}" + (tr("canvas.last_time_not_sent").format(err=err) if err else "")
             parts = [ses.provider_label, ses.session]
             if tail is not n:
-                parts.append(tr("接在{after}").format(after=after))
+                parts.append(tr("canvas.continue").format(after=after))
             if busy:
-                parts.append(tr("等回答中"))
+                parts.append(tr("canvas.waiting_for_an_answer"))
             elif ses.state not in ("idle", "checking"):
                 parts.append(state_message(ses.state))     # 空闲（可以发送）是常态、核对一闪而过：都不用说
             if err:
-                parts.append(tr("未发送：{err}").format(err=err))
+                parts.append(tr("canvas.not_sent_3").format(err=err))
             txt = " · ".join(parts)
             kind = "session"
         elif n.status == DRAFT:
             k = len(n.attachments)
-            txt = tr("草稿 · {n} 张图").format(n=k) if k else tr("新问题")
-            tip = txt + (tr(" · 在图上拖动 = 圈画") if k else "") + (tr(" · 时间条上移动 = 换帧") if has_vid else "")
+            txt = tr("canvas.draft_images").format(n=k) if k else tr("canvas.new_question")
+            tip = txt + (tr("canvas.drag_on_the_image_annotate") if k else "") + (tr("canvas.move_along_time_bar_change") if has_vid else "")
             kind = "draft"
         elif n.origin == "fork":
             src = n.meta.get("provider", "")
             src = {"claude": "Claude Code", "codex": "Codex"}.get(src, src or "Agent")
-            how = tr("顺便问") if n.meta.get("mode", "btw") == "btw" and n.meta.get("provider") == "claude" else tr("一次性分叉")
-            txt = tr("{src} · {how}").format(src=src, how=how) + (tr(" · 回答中…") if n.status == PENDING else "")
-            tip = tr("{src} · {how} · 只有这一个回答，不能接着问").format(src=src, how=how)
+            how = tr("canvas.side_question") if n.meta.get("mode", "btw") == "btw" and n.meta.get("provider") == "claude" else tr("canvas.one_off_fork")
+            txt = tr("canvas.text").format(src=src, how=how) + (tr("canvas.answering") if n.status == PENDING else "")
+            tip = tr("canvas.only_answer_follow_up").format(src=src, how=how)
             kind = "leaf"
         else:
-            q = _plain(n.prompt)[:18] or tr("这张图")
-            txt = tr("分叉自「{q}」").format(q=q)
-            tip = txt + tr(" · 回车提问会成为新分支")
+            q = _plain(n.prompt)[:18] or tr("canvas.this_image")
+            txt = tr("canvas.branched_from").format(q=q)
+            tip = txt + tr("canvas.enter_ask_new_branch")
             kind = "branch"
         can_undo = n.status == DRAFT and any(a.strokes for a in n.attachments)
         running, why_not = False, ""
@@ -5093,7 +5091,7 @@ class CanvasOverlay(QWidget):
             if n.status == DRAFT:
                 return
             if n.origin == "fork":
-                self.flash(self.LEAF_NO_FOLLOWUP)
+                self.flash(tr(self.LEAF_NO_FOLLOWUP))
                 return
             self.select(nid)
             self.composer.edit.setFocus()
@@ -5134,7 +5132,7 @@ class CanvasOverlay(QWidget):
             self.send_to_session(n, text)
             return
         if n.origin == "fork":
-            self.flash(self.LEAF_NO_FOLLOWUP)
+            self.flash(tr(self.LEAF_NO_FOLLOWUP))
             return
         if n.status == DRAFT:
             if not text and not n.attachments:
@@ -5173,7 +5171,7 @@ class CanvasOverlay(QWidget):
                 imgs = [im for a in atts for im in attachment_images(store, a, max_vf)]
                 turns.append((role, text, imgs))
             self.last_turns = turns
-            return client.stream(SYSTEM_CHAT, turns, progress, cancel=cancel)
+            return client.stream(system_chat(), turns, progress, cancel=cancel)
 
         def on_delta(t):
             node = self.store.nodes.get(nid)
@@ -5194,7 +5192,7 @@ class CanvasOverlay(QWidget):
             node = self.store.nodes.get(nid)
             if node:
                 node.status = ERROR
-                node.answer = (node.answer + "\n\n" if node.answer else "") + tr("**出错**：{msg}").format(msg=msg)
+                node.answer = (node.answer + "\n\n" if node.answer else "") + tr("canvas.error").format(msg=msg)
                 self._mark_dirty(nid)
                 self.request_save()
 
@@ -5214,7 +5212,7 @@ class CanvasOverlay(QWidget):
         n = self.store.nodes.get(nid)
         if n and n.status in (PENDING, STREAMING):
             n.status = ERROR
-            n.answer = (n.answer + "\n\n" if n.answer else "") + tr("（已停止）")
+            n.answer = (n.answer + "\n\n" if n.answer else "") + tr("canvas.stopped")
             self._mark_dirty(nid)
             self.request_save()
 
@@ -5437,20 +5435,20 @@ class CanvasOverlay(QWidget):
         m.setStyleSheet(theme.MENU_CSS)
         acts = {}
         k = len(self.picked)
-        acts[m.addAction(icon("tidy"), tr("整理选中的 {n} 个节点\tL").format(n=k))] = lambda: self.tidy("selection")
-        sub = m.addMenu(icon("card"), tr("显示为"))
+        acts[m.addAction(icon("tidy"), tr("canvas.tidy_selected_nodes_l").format(n=k))] = lambda: self.tidy("selection")
+        sub = m.addMenu(icon("card"), tr("canvas.show_as"))
         sub.setStyleSheet(theme.MENU_CSS)
         for mode, label, ic, key in MODE_CHOICES:
             acts[sub.addAction(icon(ic), f"{tr(label)}\t{key}")] = (lambda mode=mode: self._set_mode_many(self.picked, mode))
-        a = m.addAction(tr("锁定形态（整理时不变）"))
+        a = m.addAction(tr("canvas.lock_form_kept_when_tidying"))
         a.setObjectName("sdd-lock-forms")
         acts[a] = lambda: self.lock_forms(self.picked, True)
         if any(layout.is_locked(self.store.nodes[i]) for i in self.picked if i in self.store.nodes):
-            a = m.addAction(tr("解除形态锁定"))
+            a = m.addAction(tr("canvas.unlock_form"))
             a.setObjectName("sdd-unlock-forms")
             acts[a] = lambda: self.lock_forms(self.picked, False)
         m.addSeparator()
-        acts[m.addAction(tr("取消选择\tEsc"))] = self.clear_picks
+        acts[m.addAction(tr("canvas.deselect_esc"))] = self.clear_picks
         a = self.exec_menu(m, screen_pos)
         if a in acts:
             acts[a]()
@@ -5469,10 +5467,10 @@ class CanvasOverlay(QWidget):
                     acts[a]()
                 return
         elif n.status != DRAFT and n.origin != "fork":
-            acts[m.addAction(icon("branch"), tr("分叉提问\tB"))] = lambda: self.node_action(n.id, "branch")
+            acts[m.addAction(icon("branch"), tr("canvas.branch_question_b"))] = lambda: self.node_action(n.id, "branch")
         if n.attachments:
-            acts[m.addAction(icon("read"), tr("划线读图\tG"))] = lambda: self.node_action(n.id, "read")
-        sub = m.addMenu(icon("card"), tr("显示为"))
+            acts[m.addAction(icon("read"), tr("canvas.read_image_g"))] = lambda: self.node_action(n.id, "read")
+        sub = m.addMenu(icon("card"), tr("canvas.show_as"))
         sub.setStyleSheet(theme.MENU_CSS)
         for k, label, ic, key in MODE_CHOICES:
             a = sub.addAction(icon(ic), f"{tr(label)}\t{key}")
@@ -5481,36 +5479,36 @@ class CanvasOverlay(QWidget):
             acts[a] = (lambda k=k: self._set_mode(n, k))
         if self.lockable(n):
             locked = layout.is_locked(n)
-            a = m.addAction(tr("解除形态锁定") if locked else tr("锁定形态（整理时不变）"))
+            a = m.addAction(tr("canvas.unlock_form") if locked else tr("canvas.lock_form_kept_when_tidying"))
             a.setObjectName("sdd-lock-form")
-            a.setToolTip(tr("整理并重设形态时保持现在的形态和尺寸，位置照样整理"))
+            a.setToolTip(tr("canvas.keeps_current_form_size_tidying"))
             acts[a] = (lambda on=not locked: self.lock_forms([n.id], on))
         vids = [a.capture_id for a in n.attachments
                 if self.store.captures.get(a.capture_id) and self.store.captures[a.capture_id].kind == "video"]
         if vids:
             from .app import open_path
-            acts[m.addAction(icon("play"), tr("用播放器打开录屏"))] = lambda: open_path(self.store.video_path(vids[0]))
+            acts[m.addAction(icon("play"), tr("canvas.open_recording_in_player"))] = lambda: open_path(self.store.video_path(vids[0]))
         if n.answer:
-            acts[m.addAction(icon("copy"), tr("复制回答"))] = lambda: QApplication.clipboard().setText(n.answer)
+            acts[m.addAction(icon("copy"), tr("canvas.copy_answer"))] = lambda: QApplication.clipboard().setText(n.answer)
         if n.origin == "fork":
             if n.status in (DONE, ERROR) and self.sessions is not None:
-                acts[m.addAction(icon("retry"), tr("再问一次"))] = lambda: self.refork(n.id)
+                acts[m.addAction(icon("retry"), tr("canvas.ask_again"))] = lambda: self.refork(n.id)
             if n.status == PENDING and self.sessions is not None:
-                acts[m.addAction(icon("stop"), tr("停止"))] = lambda: self.stop_fork_node(n.id)
+                acts[m.addAction(icon("stop"), tr("canvas.stop"))] = lambda: self.stop_fork_node(n.id)
         elif not n.session_id:
             if n.status in (DONE, ERROR):
-                acts[m.addAction(icon("retry"), tr("重新回答"))] = lambda: self.ask(n)
+                acts[m.addAction(icon("retry"), tr("canvas.answer_again"))] = lambda: self.ask(n)
             if n.status in (PENDING, STREAMING):
-                acts[m.addAction(icon("stop"), tr("停止回答"))] = lambda: self.stop_answer(n.id)
+                acts[m.addAction(icon("stop"), tr("canvas.stop_answering"))] = lambda: self.stop_answer(n.id)
         m.addSeparator()
         kids = len(self.store.children(n.id))
         if n.session_id:
-            label = tr("从画布移除这一轮") + (tr("及之后的轮次") if kids else "") + "\tDelete"
+            label = tr("canvas.remove_this_turn_from_canvas") + (tr("canvas.and_later_turns") if kids else "") + "\tDelete"
         else:
-            label = tr("删除") + (tr("（含 {n} 个分叉）").format(n=kids) if kids else "") + "\tDelete"
+            label = tr("canvas.delete") + (tr("canvas.incl_forks").format(n=kids) if kids else "") + "\tDelete"
         a = m.addAction(icon("trash", theme.DANGER), label)
         if n.session_id:
-            a.setToolTip(tr("终端里的对话记录不变"))
+            a.setToolTip(tr("canvas.the_terminal_conversation_is_unchanged"))
         acts[a] = lambda: self.delete_node(n.id)
         a = self.exec_menu(m, screen_pos)
         if a in acts:
@@ -5550,11 +5548,11 @@ class CanvasOverlay(QWidget):
             if nid in self.items:
                 self.items[nid].update()
         if not k:
-            self.flash(tr("草稿、排队的消息和会话头不能锁定形态"))
+            self.flash(tr("canvas.drafts_queued_messages_session_heads"))
             return
         self.refresh_modes()
-        self.flash(tr("已锁定 {n} 个节点的形态 · 整理时只改位置").format(n=k) if on
-                       else tr("已解除 {n} 个节点的形态锁定").format(n=k))
+        self.flash(tr("canvas.locked_form_nodes_tidying_only").format(n=k) if on
+                       else tr("canvas.unlocked_the_form_of_nodes").format(n=k))
         self.request_save()
 
     def delete_node(self, nid):
@@ -5603,7 +5601,7 @@ class CanvasOverlay(QWidget):
             self.store.nodes[q.id] = q
             prev = q.id
         if keep:
-            self.flash(tr("排队的 {n} 条消息留着").format(n=len(keep)))
+            self.flash(tr("canvas.kept_queued_messages").format(n=len(keep)))
         self._after_delete(parent)
 
     def move_queued(self, nid, step: int):
@@ -5672,28 +5670,28 @@ class CanvasOverlay(QWidget):
         m.setStyleSheet(theme.MENU_CSS)
         m.setToolTipsVisible(True)
         acts = {}
-        acts[m.addAction(icon("terminal"), tr("在这里放 Agent 会话…"))] = lambda: self.request_session_at(scene_pos)
-        a = m.addAction(icon("branch"), tr("顺便问一段本机对话…"))
-        a.setToolTip(tr("从本机的 Claude Code / Codex 对话记录里选一段，问一句；不需要终端"))
+        acts[m.addAction(icon("terminal"), tr("canvas.place_an_agent_session_here"))] = lambda: self.request_session_at(scene_pos)
+        a = m.addAction(icon("branch"), tr("canvas.quick_question_about_local_conversation"))
+        a.setToolTip(tr("canvas.pick_local_claude_code_codex"))
         a.setObjectName("sdd-canvas-btw-record")
         a.setEnabled(self.sessions is not None)
         acts[a] = lambda: self.fork_record(scene_pos)
         m.addSeparator()
         sel = self.selected_id or self.active_id
         if len(self.picked) > 1:
-            acts[m.addAction(icon("tidy"), tr("整理选中的 {n} 个节点\tL").format(n=len(self.picked)))] = lambda: self.tidy("selection")
-            acts[m.addAction(tr("取消选择\tEsc"))] = self.clear_picks
-        a = m.addAction(icon("tidy"), tr("整理这一块\tL"))
+            acts[m.addAction(icon("tidy"), tr("canvas.tidy_selected_nodes_l").format(n=len(self.picked)))] = lambda: self.tidy("selection")
+            acts[m.addAction(tr("canvas.deselect_esc"))] = self.clear_picks
+        a = m.addAction(icon("tidy"), tr("canvas.tidy_this_group_l"))
         a.setEnabled(bool(sel and sel in self.store.nodes))
         acts[a] = lambda: self.tidy("component")
-        acts[m.addAction(icon("tidy"), tr("整理全部\tShift+L"))] = lambda: self.tidy("all")
+        acts[m.addAction(icon("tidy"), tr("canvas.tidy_all_shift_l"))] = lambda: self.tidy("all")
         a = m.addAction(icon("tidy"), f"{tr(self.TIDY_SCALE)}\tCtrl+Shift+L")
         a.setToolTip(tr(self.TIDY_SCALE_TIP))
         acts[a] = lambda: self.tidy("scale")
         if self._tidy_undo:
-            acts[m.addAction(icon("undo"), tr("撤销整理\tCtrl+Z"))] = self.undo_tidy
-        acts[m.addAction(icon("fit"), tr("全景\tF"))] = self.fit_all
-        sub = m.addMenu(icon("palette"), tr("主题"))
+            acts[m.addAction(icon("undo"), tr("canvas.undo_tidy_ctrl_z"))] = self.undo_tidy
+        acts[m.addAction(icon("fit"), tr("canvas.overview_f"))] = self.fit_all
+        sub = m.addMenu(icon("palette"), tr("canvas.theme"))
         sub.setStyleSheet(theme.MENU_CSS)
         for name in theme.names():
             ta = sub.addAction(status_dot(QColor(theme.THEMES[name]["accent"])), theme.label(name))
@@ -5769,27 +5767,27 @@ class CanvasOverlay(QWidget):
             return
         why = self.sessions.steer_block(sid)
         if why:
-            self.flash(tr("不能插话：{why}").format(why=why))
+            self.flash(tr("canvas.cannot_interject").format(why=why))
             return
         self.composer.edit.clear()
-        self.flash(tr("正在插话…"))
+        self.flash(tr("canvas.interjecting"))
 
         def fail(why, state):
             if state == "idle" and sid in self.store.sessions:
                 # 还没往终端里打字，Agent 就已经答完了：这句话照常发出 / 排队（不丢）
-                self.flash(tr("Agent 刚答完，这句改成正常发送"))
+                self.flash(tr("canvas.agent_just_finished_sending_normally"))
                 self.send_to_session(self.store.nodes[self.store.sessions[sid].root], text)
                 return
             if state != "pasted" and not self.composer.edit.toPlainText():
                 self.composer.edit.setPlainText(text)        # 没往终端里打字：字还给输入框，不丢
-            self.flash(tr("没有插话：{why}").format(why=why), 8000)
+            self.flash(tr("canvas.not_interjected").format(why=why), 8000)
         self.sessions.steer(sid, text, done=lambda _r: (self.sync(), self.request_save()), fail=fail)
 
     def send_to_session(self, n, text: str):
         """会话里的"提问"：永远落到链尾。链尾是草稿 → 用它；否则在链尾新起一轮。然后显式提交给 Agent。"""
         ses = self.store.sessions.get(n.session_id)
         if ses is None or self.sessions is None:
-            self.flash(tr("会话功能不可用"))
+            self.flash(tr("canvas.session_features_are_unavailable"))
             return
         tail = self.store.session_tail(ses.id)
         if tail is None:
@@ -5802,7 +5800,7 @@ class CanvasOverlay(QWidget):
             self.composer.edit.clear()
             if n.id in self.items:
                 self.items[n.id].relayout()
-            self.flash(tr("已修改这条排队的消息"))
+            self.flash(tr("canvas.queued_message_updated"))
             self.request_save()
             return
         if self.sessions.busy(ses.id) or (settled is not None and settled.status == PENDING) or queue:
@@ -5838,7 +5836,7 @@ class CanvasOverlay(QWidget):
             target = tail
         else:
             if not text:
-                self.flash(tr("Agent 还在答，答完会自动发送排队的消息"))
+                self.flash(tr("canvas.agent_still_answering_queued_messages"))
                 return
             target = self.store.add_node(tail.id, text, (), DRAFT, session_id=ses.id)
         target.meta["queue"] = {"at": time.time()}
@@ -5850,8 +5848,8 @@ class CanvasOverlay(QWidget):
         self.refresh_modes()
         self.reposition_overlays()
         why = getattr(ses, "queue_paused", "")
-        self.flash(tr("已排队（第 {k} 条）").format(k=k) + (tr(" · 队列暂停中：{why}，右键「继续发送」").format(why=why) if why
-                                          else tr(" · 上一轮答完后自动发送")))
+        self.flash(tr("canvas.queued").format(k=k) + (tr("canvas.queue_paused_right_click_resume").format(why=why) if why
+                                          else tr("canvas.sends_automatically_after_previous_turn")))
         self.request_save()
         if self.sessions is not None and not self.sessions.busy(ses.id):
             self.sessions.check(ses.id)        # 其实已经空闲了：核对一下，空闲就按顺序发出
@@ -5861,22 +5859,22 @@ class CanvasOverlay(QWidget):
             return
         ses = self.store.sessions.get(sid)
         name = ses.session if ses else ""
-        self.flash(tr("正在打开「{name}」的终端…").format(name=name))
+        self.flash(tr("canvas.opening_the_terminal_for").format(name=name))
 
         def done(r):
             if r.get("ok"):
-                self.flash(tr("已在外部终端接上「{name}」").format(name=name))
+                self.flash(tr("canvas.attached_in_an_external_terminal").format(name=name))
                 return
             # 没能确认接上：不假装成功。把命令放进剪贴板，用户在任意终端里粘贴即可
             if r.get("command"):
                 QApplication.clipboard().setText(r["command"])
             if r.get("ok") is None:
-                self.flash(tr("没能确认终端接上了「{name}」 · 没看到窗口的话，接入命令已复制：{cmd}").format(name=name, cmd=r['command']), 12000)
+                self.flash(tr("canvas.could_confirm_terminal_attached_window").format(name=name, cmd=r['command']), 12000)
             else:
-                why = "；".join(w for _a, w in r.get("tried", [])) or tr("没有可用的终端程序")
-                self.flash(tr("没能接上「{name}」（{why}） · 接入命令已复制，粘贴到任意终端运行：{cmd}").format(name=name, why=why, cmd=r['command']), 12000)
+                why = "；".join(w for _a, w in r.get("tried", [])) or tr("canvas.no_terminal_program_available")
+                self.flash(tr("canvas.could_attach_attach_command_was").format(name=name, why=why, cmd=r['command']), 12000)
 
-        self.sessions.open_terminal_async(sid, done, lambda msg: self.flash(tr("打不开终端：{msg}").format(msg=msg)))
+        self.sessions.open_terminal_async(sid, done, lambda msg: self.flash(tr("canvas.could_not_open_the_terminal").format(msg=msg)))
 
     def attach_replacement(self, sid):
         """窗格里换了一个 Agent 进程：把它接成新的一条链，放在旧链头的下方；旧链留作历史。"""
@@ -5890,29 +5888,29 @@ class CanvasOverlay(QWidget):
                 head.x, head.y = old.x, old.y + self._size_of(old.id)[1] + 48
             self.sync()
             self.select(head.id)
-            self.flash(tr("已把现在的 {agent} 接成新链，旧链留作历史").format(agent=ses.provider_label))
+            self.flash(tr("canvas.attached_current_new_chain_old").format(agent=ses.provider_label))
             self.request_save()
-        self.sessions.attach_replacement(sid, done, lambda msg: self.flash(tr("接入失败：{msg}").format(msg=msg)))
+        self.sessions.attach_replacement(sid, done, lambda msg: self.flash(tr("canvas.attach_failed").format(msg=msg)))
 
     def import_session_history(self, sid):
         """画布上已有的链：从 Agent 保存的会话记录（或终端回滚）里选一个起点，把链上最早一轮之前的轮次补进来。"""
         if not sid or self.sessions is None:
             return
-        self.flash(tr("正在读取历史…"))
+        self.flash(tr("canvas.reading_history"))
 
         def done(res):
             rows = res["rows"]
             if not rows:
-                self.flash(tr("没有更早的轮次"))
+                self.flash(tr("canvas.no_earlier_turns"))
                 return
             from PySide6.QtWidgets import QDialog, QDialogButtonBox, QLabel, QVBoxLayout
             from .session_dialog import HistoryStartPicker
             dialog = QDialog(self)
-            dialog.setWindowTitle(tr("导入更早的历史"))
+            dialog.setWindowTitle(tr("canvas.import_earlier_history"))
             dialog.setMinimumWidth(460)
             layout = QVBoxLayout(dialog)
-            source = tr("Agent 会话记录") if res["source"] == "transcript" else tr("终端回滚")
-            layout.addWidget(QLabel(tr("{source}里还有 {n} 轮，从哪一轮开始补入：").format(source=source, n=len(rows))))
+            source = tr("canvas.agent_transcript") if res["source"] == "transcript" else tr("canvas.terminal_scrollback")
+            layout.addWidget(QLabel(tr("canvas.has_more_turns_backfill_which").format(source=source, n=len(rows))))
             if res.get("note"):
                 layout.addWidget(QLabel(res["note"]))
             picker = HistoryStartPicker()
@@ -5920,8 +5918,8 @@ class CanvasOverlay(QWidget):
             layout.addWidget(picker)
             buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
             accept = buttons.button(QDialogButtonBox.Ok)
-            accept.setText(tr("补入"))
-            buttons.button(QDialogButtonBox.Cancel).setText(tr("取消"))
+            accept.setText(tr("canvas.backfill"))
+            buttons.button(QDialogButtonBox.Cancel).setText(tr("canvas.cancel"))
             picker.combo.currentIndexChanged.connect(lambda: accept.setEnabled(
                 picker.combo.currentData() is not None and picker.combo.currentData() >= 0))
             buttons.accepted.connect(dialog.accept)
@@ -5933,7 +5931,7 @@ class CanvasOverlay(QWidget):
             if start is None or start < 0:
                 return
             self.sessions.import_history(sid, start, lambda _nodes: (self.sync(), self.request_save()), preview=res)
-        self.sessions.history_for(sid, done, lambda msg: self.flash(tr("读不到历史：{msg}").format(msg=msg)))
+        self.sessions.history_for(sid, done, lambda msg: self.flash(tr("canvas.could_not_read_history").format(msg=msg)))
 
     def restart_session_colored(self, sid):
         ses = self.store.sessions.get(sid)
@@ -5941,15 +5939,14 @@ class CanvasOverlay(QWidget):
             return
         from PySide6.QtWidgets import QMessageBox
         r = QMessageBox.question(
-            self, tr("以彩色重新启动"),
-            tr("将结束窗格「{target}」里现在的 {agent}，在同一个窗格里用 {cmd} 接着同一段对话重新启动，"
-               "不再带 NO_COLOR。\n\n原命令里的模型等参数会保留；跳过权限的参数不会带上。").format(
+            self, tr("canvas.restart_with_color"),
+            tr("canvas.ends_current_pane_restarts_same").format(
                 target=ses.target, agent=ses.provider_label,
                 cmd="claude --resume" if ses.provider == "claude" else "codex resume"),
             QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
         if r != QMessageBox.Yes:
             return
-        self.flash(tr("正在重新启动 {agent}…").format(agent=ses.provider_label))
+        self.flash(tr("canvas.restarting").format(agent=ses.provider_label))
         self.sessions.restart_colored(sid)
 
     def sync_session(self, sid):
@@ -5971,64 +5968,64 @@ class CanvasOverlay(QWidget):
         ses = self.store.sessions.get(sid)
         if ses is not None and ses.state == "replaced":
             # 窗格里已经不是接入时的那个 Agent 进程：由用户决定，画布不猜
-            a = m.addAction(icon("terminal"), tr("把现在的 Agent 接成新链（推荐）"))
-            a.setToolTip(tr("旧链保留为历史，不再发送"))
+            a = m.addAction(icon("terminal"), tr("canvas.attach_current_agent_new_chain"))
+            a.setToolTip(tr("canvas.old_chain_kept_history_longer"))
             a.setObjectName("sdd-session-attach-new")
             acts[a] = lambda: self.attach_replacement(sid)
-            a = m.addAction(icon("sync"), tr("仍是同一段对话，继续用这条链"))
-            a.setToolTip(tr("例如在窗格里用 resume 恢复了这段对话"))
+            a = m.addAction(icon("sync"), tr("canvas.still_same_conversation_keep_using"))
+            a.setToolTip(tr("canvas.e_g_you_resumed_conversation"))
             a.setObjectName("sdd-session-rebind")
             acts[a] = lambda: self.sessions.rebind(sid)
             m.addSeparator()
-        acts[m.addAction(icon("ask"), tr("在末尾接着问\tB"))] = lambda: self.node_action(n.id, "continue")
-        acts[m.addAction(icon("terminal"), tr("在外部终端打开\tT"))] = lambda: self.open_session_terminal(sid)
-        a = m.addAction(icon("sync"), tr("同步\tS"))
-        a.setToolTip(tr("接上在终端里进行的轮次"))
+        acts[m.addAction(icon("ask"), tr("canvas.continue_at_the_end_b"))] = lambda: self.node_action(n.id, "continue")
+        acts[m.addAction(icon("terminal"), tr("canvas.open_in_external_terminal_t"))] = lambda: self.open_session_terminal(sid)
+        a = m.addAction(icon("sync"), tr("canvas.sync_s"))
+        a.setToolTip(tr("canvas.pick_up_turns_made_terminal"))
         acts[a] = lambda: self.sync_session(sid)
-        a = m.addAction(icon("branch"), tr("顺便问一句…"))
-        a.setToolTip(tr("一次性提问，只有一个回答，不影响终端里的对话"))
+        a = m.addAction(icon("branch"), tr("canvas.quick_side_question_2"))
+        a.setToolTip(tr("canvas.one_off_question_single_answer"))
         a.setObjectName("sdd-session-fork")
         a.setEnabled(ses is not None and ses.provider in ("claude", "codex"))
         acts[a] = lambda: self.fork_session(sid)
-        a = m.addAction(icon("history"), tr("导入更早的历史…"))
+        a = m.addAction(icon("history"), tr("canvas.import_earlier_history_2"))
         a.setObjectName("sdd-session-import-history")
         a.setEnabled(not busy)
         acts[a] = lambda: self.import_session_history(sid)
-        a = m.addAction(icon("palette"), tr("以彩色重新启动…"))
-        a.setToolTip(tr("在同一个窗格里接着同一段对话重启 Agent，去掉 NO_COLOR"))
+        a = m.addAction(icon("palette"), tr("canvas.restart_with_color_2"))
+        a.setToolTip(tr("canvas.restart_agent_same_pane_same"))
         a.setObjectName("sdd-session-restart-color")
         a.setEnabled(not busy)
         acts[a] = lambda: self.restart_session_colored(sid)
         if n.status == PENDING and busy:
-            a = m.addAction(icon("stop"), tr("停止等待"))
-            a.setToolTip(tr("不会打断终端里的 Agent"))
+            a = m.addAction(icon("stop"), tr("canvas.stop_waiting"))
+            a.setToolTip(tr("canvas.interrupt_agent_terminal"))
             acts[a] = lambda: self.stop_answer(n.id)
         queue = self.store.queue_of(sid)
         if n is tail and n.status == DRAFT and not self.store.is_queued(n) and (n.prompt or n.attachments):
-            acts[m.addAction(icon("send"), tr("排队发送") if (busy or queue) else tr("发送这一轮"))] = \
+            acts[m.addAction(icon("send"), tr("canvas.queue_to_send") if (busy or queue) else tr("canvas.send_this_turn"))] = \
                 lambda: self.send_to_session(n, "")
         if queue and ses is not None and ses.queue_paused and (n.origin == "session" or self.store.is_queued(n)):
-            a = m.addAction(icon("send"), tr("继续发送排队的 {n} 条消息").format(n=len(queue)))
-            a.setToolTip(tr("暂停原因：{why}").format(why=ses.queue_paused))
+            a = m.addAction(icon("send"), tr("canvas.resume_sending_queued_messages").format(n=len(queue)))
+            a.setToolTip(tr("canvas.paused_because").format(why=ses.queue_paused))
             a.setObjectName("sdd-queue-resume")
             acts[a] = lambda: self.sessions.resume_queue(sid)
         if self.store.is_queued(n):
             i = queue.index(n)
             if i > 0:
-                a = m.addAction(tr("往前排"))
+                a = m.addAction(tr("canvas.move_up"))
                 a.setObjectName("sdd-queue-up")
                 acts[a] = lambda: self.move_queued(n.id, -1)
             if i < len(queue) - 1:
-                a = m.addAction(tr("往后排"))
+                a = m.addAction(tr("canvas.move_down"))
                 a.setObjectName("sdd-queue-down")
                 acts[a] = lambda: self.move_queued(n.id, 1)
-            a = m.addAction(icon("trash", theme.DANGER), tr("取消排队（删掉这条）"))
+            a = m.addAction(icon("trash", theme.DANGER), tr("canvas.unqueue_delete_this_message"))
             a.setObjectName("sdd-queue-cancel")
             acts[a] = lambda: self.delete_node(n.id)
         m.addSeparator()
         if n.origin == "session":
-            a = m.addAction(icon("trash", theme.DANGER), tr("从画布移除会话\tDelete"))
-            a.setToolTip(tr("终端里的会话照常运行，可以重新接入"))
+            a = m.addAction(icon("trash", theme.DANGER), tr("canvas.remove_session_from_canvas_delete"))
+            a.setToolTip(tr("canvas.terminal_session_keeps_running_you"))
             acts[a] = lambda: self.delete_node(n.id)
 
     # ------------------------------------------------------------ 顺便问 / 一次性分叉（0.6.1：不需要终端）
@@ -6122,7 +6119,7 @@ class CanvasOverlay(QWidget):
             n = fn(*args)
         except Exception as e:
             diag.exception("btw.error", e, what=what)
-            self.flash(tr("顺便问没能开始：{err}").format(err=e)[:120])
+            self.flash(tr("canvas.could_start_side_question").format(err=e)[:120])
             return None
         diag.log("btw.node", what=what, node=n.id if n is not None else "-",
                  provider=n.meta.get("provider", "") if n is not None else "",
@@ -6175,11 +6172,11 @@ class CanvasOverlay(QWidget):
             m = self.fork_session(n.session_id, question or None, "btw")
         elif n.origin == "fork":
             if not question:
-                self.flash(tr("在 /btw 后面写上要问的话"))
+                self.flash(tr("canvas.write_your_question_after_btw"))
                 return None
             m = self.refork(n.id, question)
         else:
-            self.flash(tr("/btw 只能用在 Agent 会话上：先选中会话里的一个节点"))
+            self.flash(tr("canvas.btw_only_works_agent_sessions"))
             return None
         if m is not None:
             self.composer.edit.clear()
@@ -6195,7 +6192,7 @@ class CanvasOverlay(QWidget):
         if sid and sid in self.store.sessions:
             return self.fork_session(sid, text, mode)
         if not n.meta.get("transcript_id"):
-            self.flash(tr("找不到原来那段对话的记录，没法再问"))
+            self.flash(tr("canvas.could_find_original_conversation_record"))
             return None
         parent = self.store.nodes.get(n.parent) if n.parent else None
         if parent is not None:
@@ -6215,7 +6212,7 @@ class CanvasOverlay(QWidget):
         sid = n.meta.get("fork_of") if n is not None else ""
         tail = self.store.session_tail(sid) if sid and sid in self.store.sessions else None
         if tail is None:
-            self.flash(tr("原来的会话已经不在画布上"))
+            self.flash(tr("canvas.original_session_longer_canvas"))
             return
         self.select(tail.id)
         self.composer.edit.setFocus()
@@ -6225,7 +6222,7 @@ class CanvasOverlay(QWidget):
         if n is None or self.sessions is None:
             return
         self.sessions.stop_fork(nid)
-        n.status, n.answer = ERROR, tr("（已停止）")
+        n.status, n.answer = ERROR, tr("canvas.stopped")
         self._on_session_node(nid)
         self.request_save()
 
@@ -6242,37 +6239,37 @@ class CanvasOverlay(QWidget):
         """component：整理选中节点所在的连通块；all：整理全部；scale：整理全部并按结构重设每个节点的显示尺度。
         只动位置（scale 还会清掉手动形态/尺寸），父子关系从不改变。Ctrl+Z 撤销。"""
         if not self.store.nodes:
-            self.flash(tr("画布上还没有节点"))
+            self.flash(tr("canvas.canvas_has_nodes_yet"))
             return
         snap = {nid: (*(n.meta.get("home") or (n.x, n.y)), n.mode, n.w, n.h) for nid, n in self.store.nodes.items()}
         W = self.wrap_width()
         if kind == "selection":
             ids = [i for i in self.picked if i in self.store.nodes]
             if not ids:
-                self.flash(tr("先 Ctrl+单击 或 Ctrl+拖选 选中几个节点"))
+                self.flash(tr("canvas.first_select_some_nodes_ctrl"))
                 return
             pos = layout.tidy_subset(self.store, ids, self._size_of, W)
-            msg = tr("已整理选中的 {n} 个节点").format(n=len(pos))
+            msg = tr("canvas.tidied_selected_nodes").format(n=len(pos))
         elif kind == "component":
             nid = self.selected_id if self.selected_id in self.store.nodes else self.active_id
             if not nid or nid not in self.store.nodes:
-                self.flash(tr("先选中一个节点；Shift+L 整理全部"))
+                self.flash(tr("canvas.select_node_first_shift_l"))
                 return
             pos = layout.tidy_component(self.store, nid, self._size_of, W)
-            msg = tr("已整理这一块（{n} 个）").format(n=len(pos))
+            msg = tr("canvas.tidied_this_group").format(n=len(pos))
         elif kind == "all":
             pos = layout.tidy_all(self.store, self._size_of, W)
-            msg = tr("已整理全部")
+            msg = tr("canvas.tidied_everything")
         else:
             k = layout.reset_forms(self.store)
             self.refresh_modes()                  # 先按结构定形态，尺寸才对
             pos = layout.tidy_all(self.store, self._size_of, W)
-            msg = tr("已整理全部并重设形态") + (tr("（{n} 个回到自动）").format(n=k) if k else "")
+            msg = tr("canvas.tidied_everything_and_reset_forms") + (tr("canvas.back_to_auto").format(n=k) if k else "")
         self._tidy_undo = snap
         for nid in pos:                                  # 整理出来的位置就是新的原位
             self.store.nodes[nid].meta.pop("home", None)
         self._move_to(pos, done=(self.fit_all if kind in ("all", "scale") else None))
-        self.flash(msg + tr(" · Ctrl+Z 撤销"))
+        self.flash(msg + tr("canvas.ctrl_z_to_undo"))
         self.request_save()
 
     def wrap_width(self) -> float:
@@ -6294,7 +6291,7 @@ class CanvasOverlay(QWidget):
             if nid in self.store.nodes:
                 self.store.nodes[nid].meta.pop("home", None)
         self._move_to({nid: (v[0], v[1]) for nid, v in snap.items() if nid in self.store.nodes})
-        self.flash(tr("已撤销整理"))
+        self.flash(tr("canvas.undid_tidy"))
         self.request_save()
         return True
 

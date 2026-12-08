@@ -26,6 +26,7 @@ import time
 import uuid
 from dataclasses import asdict, dataclass, field
 from typing import Callable, Optional
+from .i18n import tr
 
 from .transcripts import PARSER_VERSION
 
@@ -235,20 +236,20 @@ class Store:
                     node.meta["resume"] = True
                 elif node.session_id:
                     node.status = ERROR
-                    node.answer = node.answer or "发送被中断，没有送达，可以重发。"
+                    node.answer = node.answer or tr("store.sending_was_interrupted_delivered_you")
                 else:
                     node.status = ERROR if not node.answer else DONE
             self.nodes[node.id] = node
         for ses in self.sessions.values():
             if self.queue_of(ses.id) and not ses.queue_paused:
                 # 程序没在运行的时候，终端里可能发生了别的事：不自动接着发，等用户确认
-                ses.queue_paused = "程序重启过：看一下终端，没问题再继续发送"
+                ses.queue_paused = tr("store.program_restarted_check_terminal_resume")
         for g in d.get("glosses", []):
             g["terms"] = [Term(**_known(Term, t)) for t in g.get("terms", [])]
             gl = Gloss(**_known(Gloss, g))
             if gl.status == "pending":
                 gl.status = "error"
-                gl.error = "中断"
+                gl.error = tr("store.interrupted")
             self.glosses[gl.id] = gl
         self.explain_cache = d.get("explain_cache", {})
 
@@ -342,25 +343,25 @@ class Store:
         - 会话头必须是根。"""
         p = self.nodes.get(parent) if parent else None
         if parent and p is None:
-            return "父节点不存在"
+            return tr("store.parent_node_exist")
         if origin == "fork":
             # 一次性分叉的叶子：挂在会话的一轮（或会话头）下面，自己不属于会话；
             # 0.6.1：也可以是根（从本机对话记录直接问的，不需要画布上有那段会话）
             if session_id or (p is not None and not p.session_id):
-                return "一次性分叉只能从 Agent 会话里分出"
+                return tr("store.one_off_fork_only_branch")
             return ""
         if p is not None and p.origin == "fork":
-            return "一次性分叉是叶子，不能接着问"
+            return tr("store.one_off_fork_leaf_cannot")
         if p is None:
             if session_id and origin != "session":
-                return "会话的一轮必须接在会话链上"
+                return tr("store.session_turn_must_attached_session")
             return ""
         if not p.session_id:
-            return "不能把 Agent 会话接在普通节点下面" if session_id else ""
+            return tr("store.agent_session_cannot_attached_under") if session_id else ""
         if session_id != p.session_id:
-            return "会话链上不能分叉"
+            return tr("store.a_session_chain_cannot_branch")
         if self.chain_children(p.id):
-            return "只能接在会话的最后一轮后面"
+            return tr("store.only_continue_after_last_turn")
         return ""
 
     def add_node(self, parent: Optional[str], prompt: str = "", capture_ids=(), status=DRAFT,
@@ -383,7 +384,7 @@ class Store:
     def add_session(self, ses: AgentSession, x=None, y=None) -> Node:
         """登记会话并建会话头节点（根）。"""
         self.sessions[ses.id] = ses
-        head = self.add_node(None, f"{ses.provider_label} · {ses.session}", (), DONE, x, y,
+        head = self.add_node(None, tr("canvas.text").format(src=ses.provider_label, how=ses.session), (), DONE, x, y,
                              origin="session", session_id=ses.id)
         head.mode = "card"
         ses.root = head.id
@@ -474,7 +475,7 @@ class Store:
                 n.x += step * len(rows)
             out, parent = [], after
             for i, (prompt, answer) in enumerate(rows):
-                n = Node(new_id("n"), parent.id, prompt or "（终端里的一轮）", [], answer or "", DONE,
+                n = Node(new_id("n"), parent.id, prompt or tr("sessions.a_turn_from_the_terminal"), [], answer or "", DONE,
                          origin="terminal", session_id=sid)
                 n.x, n.y = after.x + step * (i + 1), after.y
                 n.meta = dict(meta or {}, key=echo_key(prompt))
@@ -548,7 +549,7 @@ class Store:
 
     @staticmethod
     def pin_prompt(term_text: str) -> str:
-        return f"「{term_text}」是什么意思？"
+        return tr("store.what_does_mean").format(term=term_text)
 
     def pinned_node(self, capture_id: str, term_text: str) -> Optional[Node]:
         """这张图上的这个词是否已经钉到画布（按 来源=划线 + 同一张图 + 同一个问题 识别，不改数据格式）。"""

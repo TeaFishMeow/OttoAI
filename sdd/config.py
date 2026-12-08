@@ -7,6 +7,7 @@ import sys
 from dataclasses import asdict, dataclass, field
 
 from . import APP_NAME
+from .i18n import tr
 
 
 def data_dir() -> str:
@@ -33,11 +34,11 @@ def instance_name() -> str:
 
 
 DEFAULT_PRESETS = [
-    "解释一下这是什么",
-    "这里哪里有问题？",
-    "翻译成中文",
-    "总结要点",
-    "下一步我该怎么做？",
+    "config.preset_explain",
+    "config.preset_what_is_wrong",
+    "config.preset_translate",
+    "config.preset_summarize",
+    "config.preset_next_step",
 ]
 
 
@@ -64,8 +65,8 @@ class Settings:
     record_max_seconds: int = 120
     max_video_frames: int = 8              # 一段录屏最多给模型几帧
     middle_drag: bool = False              # 中键模式：按住中键拖动 = 截图
-    presets: list = field(default_factory=lambda: list(DEFAULT_PRESETS))
-    profile: str = "中文母语，熟悉日常英语和基础编程概念。"
+    presets: list = field(default_factory=lambda: [tr(p) for p in DEFAULT_PRESETS])
+    profile: str = field(default_factory=lambda: tr("config.native_chinese_speaker_comfortable_everyday"))
     threshold: float = 0.5
     ocr_lang: str = ""                      # 空=系统用户语言；如 en-US / zh-Hans-CN
     canvas_opacity: float = 0.62

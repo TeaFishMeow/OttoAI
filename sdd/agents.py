@@ -42,7 +42,7 @@ from dataclasses import dataclass, field
 from typing import Callable, Optional
 
 from . import proctree
-
+from .i18n import tr
 IS_WIN = sys.platform == "win32"
 KINDS = ("claude", "codex")
 MODEL_RE = re.compile(r"^[A-Za-z0-9._:\-\[\]]{1,80}$")
@@ -69,12 +69,12 @@ class AgentInfo:
     def label(self) -> str:
         name = {"claude": "Claude CLI", "codex": "Codex CLI"}[self.kind]
         if not self.path:
-            return f"{name}：未找到"
+            return tr("agents.not_found").format(name=name)
         if self.logged_in is True:
-            return f"{name} {self.version}：已登录"
+            return tr("agents.signed_in").format(name=name, version=self.version)
         if self.logged_in is False:
-            return f"{name} {self.version}：未登录（{self.detail}）"
-        return f"{name} {self.version}：状态未知（{self.detail}）"
+            return tr("agents.not_signed_in").format(name=name, version=self.version, detail=self.detail)
+        return tr("agents.unknown_status").format(name=name, version=self.version, detail=self.detail)
 
 
 def candidate_paths(kind: str, env=None) -> list[str]:
@@ -139,7 +139,7 @@ def detect(kind: str, env=None, timeout=20) -> AgentInfo:
             info.path = p
             break
     if not info.path:
-        info.detail = "未找到可执行文件"
+        info.detail = tr("agents.executable_not_found")
         return info
     try:
         rc, out = _quick([info.path, "--version"], timeout)
@@ -147,7 +147,7 @@ def detect(kind: str, env=None, timeout=20) -> AgentInfo:
         info.version = m.group(0) if m else ""
         if rc != 0:
             info.logged_in = None
-            info.detail = f"--version 失败（rc={rc}）"
+            info.detail = tr("agents.version_failed_rc").format(rc=rc)
             return info
         if kind == "claude":
             rc, out = _quick([info.path] + CLAUDE_SCOPE + ["auth", "status", "--json"], timeout)   # 与推理同一作用域
@@ -155,25 +155,25 @@ def detect(kind: str, env=None, timeout=20) -> AgentInfo:
                 d = json.loads(out[out.find("{"): out.rfind("}") + 1])
                 info.logged_in = bool(d.get("loggedIn"))
                 method = d.get("authMethod") or d.get("apiProvider") or ""
-                info.detail = str(method)[:40] if info.logged_in else "请先在终端运行 claude 并登录"
+                info.detail = str(method)[:40] if info.logged_in else tr("agents.run_claude_terminal_sign_first")
             except ValueError:
                 info.logged_in = None
-                info.detail = f"无法读取登录状态（rc={rc}）"
+                info.detail = tr("agents.could_read_sign_status_rc").format(rc=rc)
         else:
             rc, out = _quick([info.path, "login", "status"], timeout)
             low = out.lower()
             if rc == 0 and "logged in" in low and "not logged in" not in low:
                 info.logged_in = True
-                info.detail = "ChatGPT 登录" if "chatgpt" in low else "已登录"
+                info.detail = tr("agents.chatgpt_sign_in") if "chatgpt" in low else tr("agents.signed_in_2")
             else:
                 info.logged_in = False
-                info.detail = "请先在终端运行 codex login"
+                info.detail = tr("agents.run_codex_login_terminal_first")
     except subprocess.TimeoutExpired:
         info.logged_in = None
-        info.detail = "检测超时"
+        info.detail = tr("agents.detection_timed_out")
     except OSError as e:
         info.logged_in = None
-        info.detail = f"无法运行：{e.strerror or e}"
+        info.detail = tr("agents.could_not_run").format(error=e.strerror or e)
     return info
 
 
@@ -200,7 +200,7 @@ class Registry:
                 try:
                     res[k] = detect(k, env)
                 except Exception as e:  # 检测失败也要透明地报告
-                    res[k] = AgentInfo(k, detail=f"检测出错：{e}")
+                    res[k] = AgentInfo(k, detail=tr("agents.detection_error").format(error=e))
             with self._lock:
                 self.infos = res
                 self.running = False
@@ -289,9 +289,9 @@ def run_cli(argv: list, stdin_text: str, cwd: str, on_line: Callable[[str], None
     try:
         while True:
             if cancel and cancel():
-                raise CliError("已取消")
+                raise CliError(tr("agents.cancelled"))
             if time.monotonic() > deadline:
-                raise CliError(f"超时（{int(timeout)} 秒）")
+                raise CliError(tr("agents.timed_out_s").format(seconds=int(timeout)))
             try:
                 line = q.get(timeout=0.1)
             except queue.Empty:
@@ -302,7 +302,7 @@ def run_cli(argv: list, stdin_text: str, cwd: str, on_line: Callable[[str], None
         try:   # 正常结束：等主进程退出，并清掉它遗留的后代
             rc = proctree.finish(proc, max(1.0, deadline - time.monotonic()))
         except subprocess.TimeoutExpired:
-            raise CliError(f"超时（{int(timeout)} 秒）") from None
+            raise CliError(tr("agents.timed_out_s").format(seconds=int(timeout))) from None
         return rc, "".join(err_buf)[-1500:]
     except BaseException:      # 取消、超时、工具事件（on_line 抛出）、其它异常：整棵树立即结束
         kill_tree(proc)
@@ -323,27 +323,27 @@ def _flatten(system: str, turns, for_codex: bool):
     images = []
     multi = len(turns) > 1
     if for_codex:
-        blocks.append(("text", "【系统说明】\n" + system + "\n"))
+        blocks.append(("text", tr("agents.system_notes") + "\n" + system + "\n"))
     for idx, (role, text, imgs) in enumerate(turns):
         last = idx == len(turns) - 1
         if multi:
-            head = "【用户·当前问题】" if (role == "user" and last) else ("【用户】" if role == "user" else "【助手之前的回答】")
+            head = (tr("agents.user_current_question") if (role == "user" and last) else
+                    (tr("agents.user") if role == "user" else tr("agents.assistant_s_earlier_answer")))
             blocks.append(("text", "\n" + head))
         for im in imgs:
             images.append(im)
             k = len(images)
             if for_codex:
-                blocks.append(("text", f"[图片 {k}]" + (f" {im.label}" if im.label else "")))
+                blocks.append(("text", tr("agents.image").format(k=k) + (f" {im.label}" if im.label else "")))
             else:
                 if im.label:
                     blocks.append(("text", im.label))
                 blocks.append(("image", im))
-        blocks.append(("text", text or "（见图）"))
+        blocks.append(("text", text or tr("agents.see_image")))
     if multi:
-        blocks.append(("text", "\n请只回答最后的【用户·当前问题】，可以参考之前的对话与图片。"))
+        blocks.append(("text", "\n" + tr("agents.answer_only_final_user_current")))
     if for_codex and images:
-        blocks.insert(1, ("text", f"（本消息附带 {len(images)} 张图片，按 [图片 1]…[图片 {len(images)}] 的顺序附加。"
-                                  "只根据图片与文字作答，不要运行命令、不要读写文件、不要联网。）"))
+        blocks.insert(1, ("text", tr("agents.message_includes_images_attached_order").format(n=len(images))))
     return blocks, images
 
 
@@ -379,7 +379,7 @@ def claude_argv(path: str, system: str, model: str = "") -> list:
             "--include-partial-messages"] + CLAUDE_LOCKDOWN + ["--system-prompt", system]
     if model:
         if not MODEL_RE.match(model):
-            raise CliError(f"模型名不合法：{model!r}")
+            raise CliError(tr("agents.invalid_model_name").format(model=repr(model)))
         argv += ["--model", model]
     return argv
 
@@ -416,16 +416,16 @@ def run_claude(path: str, system: str, turns, on_delta, model="", timeout=180.0,
             state["init"] = True
             bad = claude_violation(ev)
             if bad:
-                raise CliError(f"Claude CLI 未能禁用工具/扩展（{bad}），已中止")
+                raise CliError(tr("agents.claude_cli_could_disable_tools").format(bad=bad))
         elif t == "system" and "hook" in str(ev.get("subtype", "")):
             # hooks 已全部关闭。仍然出现 hook 事件，说明有关不掉的东西在运行，例如组织策略强制的 hooks
-            raise CliError(f"Claude CLI 运行了 hook（{ev.get('hook_name') or ev.get('subtype')}），已中止。"
-                           "可能是组织策略强制的 hooks，请改用 Codex CLI 或 API")
+            raise CliError(tr("agents.claude_cli_ran_hook_aborted").format(
+                hook=ev.get("hook_name") or ev.get("subtype")))
         elif t == "stream_event":
             e = ev.get("event") or {}
             if e.get("type") == "content_block_start" and (e.get("content_block") or {}).get("type") in (
                     "tool_use", "server_tool_use"):
-                raise CliError("Claude CLI 试图调用工具，已中止")
+                raise CliError(tr("agents.claude_cli_tried_call_tool"))
             if e.get("type") == "content_block_delta" and (e.get("delta") or {}).get("type") == "text_delta":
                 s = e["delta"].get("text", "")
                 state["text"].append(s)
@@ -434,13 +434,13 @@ def run_claude(path: str, system: str, turns, on_delta, model="", timeout=180.0,
         elif t == "assistant":
             for c in (ev.get("message") or {}).get("content") or []:
                 if c.get("type") in ("tool_use", "server_tool_use"):
-                    raise CliError("Claude CLI 试图调用工具，已中止")
+                    raise CliError(tr("agents.claude_cli_tried_call_tool"))
                 if c.get("type") == "text" and not state["streamed"]:
                     state["text"].append(c.get("text", ""))
                     on_delta(c.get("text", ""))
         elif t == "result":
             if ev.get("is_error") or ev.get("subtype") != "success":
-                state["error"] = str(ev.get("result") or ev.get("subtype") or "失败")[:500]
+                state["error"] = str(ev.get("result") or ev.get("subtype") or tr("agents.failed"))[:500]
             else:
                 state["final"] = ev.get("result")
 
@@ -450,11 +450,11 @@ def run_claude(path: str, system: str, turns, on_delta, model="", timeout=180.0,
     finally:
         proctree.remove_tree(tmp)   # 只删本次新建的目录；Windows 上对共享冲突有界重试
     if state["error"]:
-        raise CliError("Claude CLI 报错：" + state["error"])
+        raise CliError(tr("agents.claude_cli_error") + state["error"])
     if rc != 0:
-        raise CliError(f"Claude CLI 退出码 {rc}：{err.strip()[-400:] or '无输出'}")
+        raise CliError(tr("agents.claude_cli_exit_code").format(rc=rc, err=err.strip()[-400:] or tr("agents.no_output")))
     if not state["init"]:
-        raise CliError("Claude CLI 没有输出预期的 stream-json（版本不兼容？）")
+        raise CliError(tr("agents.claude_cli_did_output_expected"))
     text = "".join(state["text"])
     if state["final"] is not None and not text:
         text = state["final"]
@@ -501,7 +501,7 @@ def codex_argv(path: str, workdir: str, image_paths: list, model: str = "", effo
             argv += ["--disable", f]
     if model:
         if not MODEL_RE.match(model):
-            raise CliError(f"模型名不合法：{model!r}")
+            raise CliError(tr("agents.invalid_model_name").format(model=repr(model)))
         argv += ["-m", model]
     for p in image_paths:
         argv += ["-i", p]
@@ -537,7 +537,7 @@ def run_codex(path: str, system: str, turns, on_delta, model="", fast=False, tim
             item = ev.get("item") or {}
             it = item.get("type")
             if it and it not in CODEX_ALLOWED_ITEMS:
-                raise CliError(f"Codex CLI 试图使用工具（{it}），已中止")
+                raise CliError(tr("agents.codex_cli_tried_use_tool").format(item=it))
             if t == "item.completed" and it == "agent_message":
                 s = item.get("text", "")
                 state["msgs"].append(s)
@@ -552,9 +552,9 @@ def run_codex(path: str, system: str, turns, on_delta, model="", fast=False, tim
     finally:
         proctree.remove_tree(tmp)   # 只删本次新建的目录；Windows 上对共享冲突有界重试
     if state["fatal"] or (state["error"] and not state["msgs"]):
-        raise CliError("Codex CLI 报错：" + str(state["fatal"] or state["error"])[:500])
+        raise CliError(tr("agents.codex_cli_error") + str(state["fatal"] or state["error"])[:500])
     if rc != 0:
-        raise CliError(f"Codex CLI 退出码 {rc}：{err.strip()[-400:] or '无输出'}")
+        raise CliError(tr("agents.codex_cli_exit_code").format(rc=rc, err=err.strip()[-400:] or tr("agents.no_output")))
     if not state["events"]:
-        raise CliError("Codex CLI 没有输出预期的 JSONL 事件（版本不兼容？）")
+        raise CliError(tr("agents.codex_cli_did_output_expected"))
     return "\n\n".join(state["msgs"])

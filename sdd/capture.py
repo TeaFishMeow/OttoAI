@@ -22,11 +22,11 @@ class RegionSelector(QWidget):
 
     def __init__(self, hint: str = "", external: bool = False, start=None,
                  mode: str = "capture"):
-        hint = hint or tr("拖动框选 · 单击=整屏 · Esc 取消")
+        hint = hint or tr("capture.drag_select_click_whole_screen")
         super().__init__(None, Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
         self.setAttribute(Qt.WA_DeleteOnClose)
         self.setObjectName(f"sdd-selector-{mode}")
-        self.setAccessibleName({"capture": tr("截图框选"), "record": tr("录屏框选"), "gloss": tr("划线框选")}.get(mode, tr("框选")))
+        self.setAccessibleName({"capture": tr("capture.screenshot_region_selection"), "record": tr("capture.recording_region_selection"), "gloss": tr("capture.underline_region_selection")}.get(mode, tr("capture.region_selection")))
         self.mode = mode if mode in MODES else "capture"
         self.screen_ = screen_at_cursor()
         self.frozen = grab_screen(self.screen_)

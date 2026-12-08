@@ -19,6 +19,8 @@ import sys
 import tempfile
 from typing import Optional
 
+from .i18n import tr
+
 _backend_cache: Optional[str] = None
 
 
@@ -82,7 +84,7 @@ async def _win_ocr(png: bytes, lang: str):
     if engine is None:
         engine = OcrEngine.try_create_from_user_profile_languages()
     if engine is None:
-        raise RuntimeError("系统没有 OCR 语言包：在 Windows 设置 → 时间和语言 → 语言里添加语言并勾选 OCR")
+        raise RuntimeError(tr("ocr.ocr_language_pack_installed_windows"))
     res = await engine.recognize_async(bmp)
     lines = []
     for line in res.lines:

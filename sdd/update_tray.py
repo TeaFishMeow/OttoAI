@@ -61,14 +61,14 @@ class UpdateController(QObject):
                 self.changed.emit()
                 if manual or rel.version not in self._announced:
                     self._announced.add(rel.version)
-                    how = tr("点这里升级") if self.kind != "source" else tr("点这里打开下载页")
-                    self.app.notify(tr("{app} {version} 可以升级").format(app=tr("说的道理"), version=rel.version),
-                                    tr("当前 {current}。{how}，也可以从托盘菜单升级。").format(current=__version__, how=how), kind="update")
+                    how = tr("update_tray.click_here_to_upgrade") if self.kind != "source" else tr("update_tray.click_here_open_download_page")
+                    self.app.notify(tr("update_tray.is_available").format(app=tr("app.shuodedaoli"), version=rel.version),
+                                    tr("update_tray.current_upgrade_tray_menu").format(current=__version__, how=how), kind="update")
                 return
             self.state = "idle" if prev != "available" else prev
             self.changed.emit()
             if manual:
-                self.app.notify(tr("已是最新版本"), f"{APP_NAME} {__version__}")
+                self.app.notify(tr("update_tray.already_up_to_date"), f"{APP_NAME} {__version__}")
 
         def fail(msg):
             self._task = None
@@ -76,7 +76,7 @@ class UpdateController(QObject):
             self.changed.emit()
             diag.log("update.check_failed", error=msg)
             if manual:
-                self.app.notify(tr("检查更新失败"), msg)
+                self.app.notify(tr("update_tray.update_check_failed"), msg)
 
         self._task = run_task(lambda _p: updater.fetch_latest(), done, fail)
 
@@ -94,7 +94,7 @@ class UpdateController(QObject):
         if self.kind == "source" or asset is None or sys.platform != "win32":
             QDesktopServices.openUrl(QUrl(rel.page))
             return
-        self.state, self.detail = "downloading", tr("正在下载 {version}…").format(version=rel.version)
+        self.state, self.detail = "downloading", tr("update_tray.downloading").format(version=rel.version)
         self.changed.emit()
         diag.log("update.start", version=rel.version, kind=self.kind)
         self._wait.start()            # 下载的同时就开始看能不能升级
@@ -120,7 +120,7 @@ class UpdateController(QObject):
             self.state, self.detail = "failed", msg
             self.changed.emit()
             diag.log("update.failed", version=rel.version, error=msg)
-            self.app.notify(tr("升级没有完成"), tr("{msg}\n当前版本照常使用，可以稍后在托盘菜单重试。").format(msg=msg))
+            self.app.notify(tr("app.upgrade_did_not_finish"), tr("update_tray.current_version_keeps_working_retry").format(msg=msg))
 
         self._task = run_task(work, done, fail, on_progress, with_cancel=True)
 
@@ -155,8 +155,8 @@ class UpdateController(QObject):
                 self.detail = text
                 self.changed.emit()
                 if first:
-                    self.app.notify(tr("{version} 已下载").format(version=self.release.version),
-                                    tr("等{what}后自动升级。托盘菜单里可以现在就升级或取消。").format(what=text.split('（')[0]))
+                    self.app.notify(tr("update_tray.downloaded").format(version=self.release.version),
+                                    tr("update_tray.auto_upgrading_after_you_upgrade").format(what=text.split('（')[0]))
             return
         # A user can start a turn directly in the terminal while the canvas is hidden.
         # Wait for an observation made after the download before handing off the app.
@@ -164,7 +164,7 @@ class UpdateController(QObject):
         if stale:
             for sid in stale:
                 self.app.sessions.check(sid)
-            self.detail = tr("正在核对终端会话")
+            self.detail = tr("update_tray.checking_terminal_sessions")
             self._first_detail = True
             self.changed.emit()
             return
@@ -175,7 +175,7 @@ class UpdateController(QObject):
         if self.prepared is None:
             return
         self._wait.stop()
-        self.state, self.detail = "installing", tr("正在升级到 {version}").format(version=self.prepared.version)
+        self.state, self.detail = "installing", tr("update_tray.upgrading_to").format(version=self.prepared.version)
         self.changed.emit()
         diag.log("update.install", version=self.prepared.version, kind=self.prepared.kind)
         self.app.quit_for_update(self.prepared)
@@ -185,17 +185,17 @@ class UpdateController(QObject):
         rel = self.release
         if self.state == "available" and rel is not None:
             if self.kind == "source":
-                return tr("新版 {version}：打开下载页").format(version=rel.version)
-            return tr("升级到 {version}").format(version=rel.version)
+                return tr("update_tray.new_version_open_download_page").format(version=rel.version)
+            return tr("update_tray.upgrade_to").format(version=rel.version)
         if self.state == "downloading":
-            return self.detail or tr("正在下载…")
+            return self.detail or tr("update_tray.downloading_2")
         if self.state == "waiting":
-            return (tr("升级到 {version}：等待中（{detail}）").format(version=rel.version, detail=self.detail)
-                    if self.detail else tr("正在升级到 {version}").format(version=rel.version))
+            return (tr("update_tray.upgrade_to_waiting").format(version=rel.version, detail=self.detail)
+                    if self.detail else tr("update_tray.upgrading_to").format(version=rel.version))
         if self.state == "installing":
             return self.detail
         if self.state == "failed":
-            return tr("升级失败，点此重试")
+            return tr("update_tray.upgrade_failed_click_to_retry")
         return ""
 
     def set_auto(self, on: bool):

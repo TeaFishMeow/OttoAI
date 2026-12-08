@@ -26,6 +26,7 @@ from dataclasses import dataclass, field
 from typing import Callable, Optional
 
 from . import __version__
+from .i18n import tr
 
 REPO = "TeaFishMeow/OttoAI"
 RELEASES_URL = f"https://github.com/{REPO}/releases"
@@ -115,11 +116,11 @@ def _latest_from_release_page(timeout):
         dest = page.geturl()
     prefix = RELEASES_URL + "/tag/"
     if not dest.startswith(prefix):
-        raise UpdateError("无法确认 GitHub 稳定版标签")
+        raise UpdateError(tr("updater.could_determine_github_stable_release"))
     tag = dest[len(prefix):]
     release = parse_release({"tag_name": tag, "html_url": dest})
     if release is None:
-        raise UpdateError("稳定版标签无法识别")
+        raise UpdateError(tr("updater.unrecognized_stable_release_tag"))
     if is_newer(tag):
         base = f"{RELEASES_URL}/download/{tag}/"
         with urllib.request.urlopen(_request(base + SUMS_NAME), timeout=timeout) as response:
@@ -145,10 +146,10 @@ def fetch_latest(url: str = LATEST_API, timeout: float = 15) -> Optional[Release
             try:
                 return _latest_from_release_page(timeout)
             except (OSError, ValueError) as fallback_error:
-                raise UpdateError(f"检查 GitHub 稳定版失败：{fallback_error}") from None
-        raise UpdateError(f"检查更新失败：HTTP {e.code}") from None
+                raise UpdateError(tr("updater.checking_github_stable_release_failed").format(error=fallback_error)) from None
+        raise UpdateError(tr("updater.update_check_failed_http").format(code=e.code)) from None
     except (OSError, ValueError) as e:
-        raise UpdateError(f"检查更新失败：{e}") from None
+        raise UpdateError(tr("updater.update_check_failed").format(error=e)) from None
     return parse_release(data)
 
 
@@ -190,7 +191,7 @@ def download(url: str, dest: str, progress: Callable[[int], None] = None, cancel
             got, last = 0, -1
             while True:
                 if cancel and cancel():
-                    raise UpdateError("已取消")
+                    raise UpdateError(tr("agents.cancelled"))
                 chunk = r.read(1 << 16)
                 if not chunk:
                     break
@@ -204,7 +205,7 @@ def download(url: str, dest: str, progress: Callable[[int], None] = None, cancel
     except UpdateError:
         raise
     except OSError as e:
-        raise UpdateError(f"下载失败：{e}") from None
+        raise UpdateError(tr("updater.download_failed").format(error=e)) from None
     finally:
         if os.path.exists(tmp):
             os.remove(tmp)
@@ -236,15 +237,15 @@ def check_signature(new_file: str, current_exe: str, sig: Callable[[str], tuple]
     if cur_status == "Unsupported" and sys.platform != "win32":
         return ""
     if cur_status not in ("Valid", "NotSigned"):
-        return f"无法核验当前程序的签名（{cur_status}）"
+        return tr("updater.could_verify_signature_current_program").format(status=cur_status)
     if cur_status == "Valid":
         if new_status != "Valid":
-            return f"新版签名无效（{new_status}）"
+            return tr("updater.new_version_s_signature_invalid").format(status=new_status)
         if new_subject != cur_subject:
-            return f"新版签名者与当前版本不一致：{new_subject}"
+            return tr("updater.new_version_signed_different_signer").format(subject=new_subject)
         return ""
     if new_status not in ("Valid", "NotSigned"):
-        return f"新版签名无效（{new_status}）"
+        return tr("updater.new_version_s_signature_invalid").format(status=new_status)
     return ""
 
 
@@ -253,7 +254,7 @@ def _safe_extract(zf: zipfile.ZipFile, dest: str):
     for m in zf.infolist():
         target = os.path.realpath(os.path.join(dest, m.filename))
         if target != root and not target.startswith(root + os.sep):
-            raise UpdateError(f"压缩包里有不安全的路径：{m.filename}")
+            raise UpdateError(tr("updater.archive_contains_unsafe_path").format(name=m.filename))
     zf.extractall(dest)
 
 
@@ -261,7 +262,7 @@ def _find_exe(folder: str) -> str:
     for base, _dirs, files in os.walk(folder):
         if EXE_NAME in files and os.path.isdir(os.path.join(base, "_internal")):
             return os.path.join(base, EXE_NAME)
-    raise UpdateError(f"压缩包里没有找到 {EXE_NAME}")
+    raise UpdateError(tr("updater.not_found_in_the_archive").format(name=EXE_NAME))
 
 
 def portable_target(current_exe: str, version: str) -> str:
@@ -290,9 +291,10 @@ def prepare(rel: Release, kind: str, current_exe: str, progress: Callable[[str],
     say = progress or (lambda s: None)
     asset = rel.installer() if kind == "installer" else rel.portable()
     if asset is None:
-        raise UpdateError(f"{rel.version} 没有提供{'安装包' if kind == 'installer' else '便携包'}")
+        package = tr("updater.installer") if kind == "installer" else tr("updater.portable_package")
+        raise UpdateError(tr("updater.does_not_provide_a").format(version=rel.version, package=package))
     if rel.sums() is None:
-        raise UpdateError(f"{rel.version} 缺少 {SUMS_NAME}")
+        raise UpdateError(tr("updater.is_missing").format(version=rel.version, name=SUMS_NAME))
     if workdir:
         os.makedirs(workdir, exist_ok=True)
     workdir = tempfile.mkdtemp(prefix="OttoAI-update-", dir=workdir or None)
@@ -300,13 +302,14 @@ def prepare(rel: Release, kind: str, current_exe: str, progress: Callable[[str],
     with open(sums_path, "r", encoding="utf-8") as f:
         expected = parse_sums(f.read()).get(asset.name)
     if not expected:
-        raise UpdateError(f"{SUMS_NAME} 里没有 {asset.name}")
+        raise UpdateError(tr("updater.does_not_list").format(sums=SUMS_NAME, name=asset.name))
     dest = os.path.join(workdir, asset.name)
-    download(asset.url, dest, lambda p: say(f"正在下载 {rel.version}" + (f" {p}%" if p >= 0 else "…")), cancel)
-    say("正在核对")
+    download(asset.url, dest, lambda p: say(tr("updater.downloading").format(version=rel.version)
+                                            + (tr("updater.text").format(pct=p) if p >= 0 else "…")), cancel)
+    say(tr("updater.verifying"))
     if sha256_file(dest) != expected:
         os.remove(dest)
-        raise UpdateError("下载的文件和发布的校验值不一致，已删除")
+        raise UpdateError(tr("updater.downloaded_file_match_published_checksum"))
     if kind == "installer":
         why = check_signature(dest, current_exe, sig)
         if why:
@@ -318,7 +321,7 @@ def prepare(rel: Release, kind: str, current_exe: str, progress: Callable[[str],
     os.makedirs(os.path.dirname(target), exist_ok=True)
     staging = tempfile.mkdtemp(prefix=".OttoAI-", dir=os.path.dirname(target))
     try:
-        say("正在解压")
+        say(tr("updater.extracting"))
         with zipfile.ZipFile(dest) as zf:
             _safe_extract(zf, staging)
         exe = _find_exe(staging)
@@ -329,7 +332,7 @@ def prepare(rel: Release, kind: str, current_exe: str, progress: Callable[[str],
         shutil.rmtree(staging, ignore_errors=True)
     except (OSError, zipfile.BadZipFile) as e:
         shutil.rmtree(staging, ignore_errors=True)
-        raise UpdateError(f"解压失败：{e}") from None
+        raise UpdateError(tr("updater.extraction_failed").format(error=e)) from None
     except UpdateError:
         shutil.rmtree(staging, ignore_errors=True)
         raise
@@ -357,7 +360,7 @@ def blockers(store, sessions=None, recorder=None) -> list:
     from .store import PENDING, STREAMING
     out = []
     if recorder is not None and getattr(recorder, "state", "") == "recording":
-        out.append("正在录屏")
+        out.append(tr("updater.recording_the_screen"))
     answering = [n for n in store.nodes.values() if n.status in (PENDING, STREAMING)]
     agent_busy = [s for s in store.sessions.values() if s.state in ("busy", "approval")]
     if sessions is not None:
@@ -367,13 +370,15 @@ def blockers(store, sessions=None, recorder=None) -> list:
     # 会话里的一轮看会话状态，不看节点：找不到会话时节点会一直是"等待"，不能因此永远不升级
     if agent_busy or turns:
         waiting_ok = any(s.state == "approval" for s in agent_busy)
-        out.append("Agent 正在回答" + ("（等你在终端里确认）" if waiting_ok else ""))
+        out.append(tr("updater.the_agent_is_answering")
+                   + (tr("updater.waiting_you_confirm_terminal") if waiting_ok else ""))
     if any(not n.session_id for n in answering):
-        out.append("还有回答没有完成")
+        out.append(tr("updater.answer_still_progress"))
     queued = sum(len(store.queue_of(sid)) for sid in store.sessions)
     if queued:
         paused = any(s.queue_paused for s in store.sessions.values() if store.queue_of(s.id))
-        out.append(f"还有 {queued} 条排队消息" + ("（队列已暂停，处理后继续）" if paused else ""))
+        out.append(tr("updater.queued_messages_remaining").format(n=queued)
+                   + (tr("updater.queue_paused_continues_after_you") if paused else ""))
     return out
 
 

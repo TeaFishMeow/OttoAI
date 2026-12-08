@@ -23,15 +23,15 @@ LINE = 1.9
 
 # 每个图标的中文名（无障碍名/提示的默认值），也是图标集的清单
 NAMES = {
-    "history": "划线历史", "fit": "全景", "mouse": "中键截图", "settings": "设置", "close": "关闭",
-    "branch": "分叉", "read": "划线读图", "pin": "钉到画布", "send": "发送", "toCanvas": "整图上画布",
-    "capture": "截图", "record": "录屏", "stop": "完成", "dot": "收成圆点", "card": "卡片", "open": "展开",
-    "freeze": "冻结", "follow": "跟随屏幕", "undo": "撤销一笔", "trash": "删除", "copy": "复制",
-    "retry": "重新回答", "play": "播放", "ask": "追问", "search": "搜索", "locate": "定位",
-    "spark": "预设", "image": "图片", "more": "更多", "pen": "圈画", "check": "完成",
+    "history": "app.underline_history", "fit": "canvas.overview", "mouse": "icons.middle_button_screenshot", "settings": "canvas.settings", "close": "theme.close",
+    "branch": "sessions.branch", "read": "canvas.read_image", "pin": "gloss.pin_to_canvas", "send": "canvas.send", "toCanvas": "canvas.whole_image_to_canvas",
+    "capture": "clicheck.screenshot", "record": "app.record_screen", "stop": "recorder.finish", "dot": "icons.shrink_to_dot", "card": "icons.card", "open": "icons.expand",
+    "freeze": "gloss.freeze", "follow": "gloss.follow_screen", "undo": "canvas.undo_one_stroke", "trash": "canvas.delete", "copy": "icons.copy",
+    "retry": "canvas.answer_again", "play": "icons.play", "ask": "gloss.follow_up", "search": "icons.search", "locate": "icons.locate",
+    "spark": "icons.presets", "image": "icons.image", "more": "icons.more", "pen": "clicheck.annotate", "check": "recorder.finish",
     # 0.5.0
-    "tidy": "整理", "terminal": "Agent 会话", "sync": "同步", "zoomin": "放大", "zoomout": "缩小",
-    "palette": "主题",
+    "tidy": "icons.tidy", "terminal": "canvas.agent_session", "sync": "icons.sync", "zoomin": "canvas.zoom_in", "zoomout": "canvas.zoom_out",
+    "palette": "canvas.theme",
 }
 
 
@@ -324,7 +324,7 @@ def icon(name: str, color: QColor = None, on_color: QColor = None, tone: QColor 
 
 def tooltip(label: str, tip: str = "", shortcut: str = "") -> str:
     from .i18n import tr
-    head = label + (tr("（{shortcut}）").format(shortcut=shortcut) if shortcut else "")
+    head = label + (tr("icons.text").format(shortcut=shortcut) if shortcut else "")
     return head + ("\n" + tip if tip else "")
 
 

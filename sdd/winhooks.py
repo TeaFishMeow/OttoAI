@@ -15,6 +15,8 @@ import sys
 import threading
 from typing import Callable, Optional
 
+from .i18n import tr
+
 IS_WIN = sys.platform == "win32"
 
 MODS = {"ctrl": 0x0002, "control": 0x0002, "alt": 0x0001, "shift": 0x0004, "win": 0x0008, "super": 0x0008}
@@ -169,15 +171,16 @@ class HookThread:
         self._tid = kernel32.GetCurrentThreadId()
 
         ids = {}
-        labels = {"capture": "截图提问", "canvas": "打开画布", "gloss": "划线读屏", "record": "录屏"}
+        labels = {"capture": tr("app.ask_with_screenshot"), "canvas": tr("app.open_canvas"),
+                  "gloss": tr("app.read_screen"), "record": tr("app.record_screen")}
         for i, (name, spec) in enumerate(self.hotkeys.items(), start=1):
             hk = parse_hotkey(spec)
             label = labels.get(name, name)
             if not hk:
-                self.failed.append(f"{label}：无法识别 {spec}")
+                self.failed.append(tr("winhooks.unrecognized_hotkey").format(label=label, spec=spec))
                 continue
             if not user32.RegisterHotKey(None, i, hk[0] | MOD_NOREPEAT, hk[1]):
-                self.failed.append(f"{label}：{spec} 已被其他程序占用")
+                self.failed.append(tr("winhooks.already_used_another_program").format(label=label, spec=spec))
                 continue
             ids[i] = name
 
@@ -241,7 +244,7 @@ class HookThread:
             self._proc = HOOKPROC(proc)  # 保持引用，防止被回收
             hook = user32.SetWindowsHookExW(14, self._proc, kernel32.GetModuleHandleW(None), 0)
             if not hook:
-                self.failed.append(f"中键模式无法启用（错误码 {ctypes.get_last_error()}）")
+                self.failed.append(tr("winhooks.could_enable_middle_button_mode").format(code=ctypes.get_last_error()))
         self.hook_installed = bool(hook)
         self._ready.set()
 

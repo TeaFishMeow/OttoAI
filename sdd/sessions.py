@@ -30,6 +30,7 @@ from . import agentscreen as scr
 from . import transcripts
 from .mux import (MuxError, Mux, PaneInfo, _proc_table, agent_identity, find_exe, open_terminal, pane_agent,
                   process_started)
+from .i18n import tr
 from .qtutil import attachment_images, run_task
 from .store import DONE, DRAFT, ERROR, PENDING, AgentSession, Node
 
@@ -49,49 +50,50 @@ class Cancelled(Exception):
 
 
 STATE_TEXT = {
-    "idle": "空闲",
-    "busy": "正在运行",
-    "approval": "等你在终端里确认",
-    "draft": "终端里有未发送的输入",
-    "dead": "窗格已退出",
-    "missing": "会话不存在",
-    "changed": "窗格已变化，需要重新确认",
-    "replaced": "已不是接入时的那个 Agent",
-    "ambiguous": "目标不唯一",
-    "unverified": "没有认出 Claude / Codex",
-    "nomux": "没有找到 tmux / psmux",
-    "unknown": "状态未知",
-    "checking": "正在核对…",
+    "idle": "agentscreen.idle",
+    "busy": "agentscreen.running",
+    "approval": "agentscreen.waiting_you_confirm_terminal",
+    "draft": "agentscreen.unsent_input_in_the_terminal",
+    "dead": "mux.the_pane_has_exited",
+    "missing": "sessions.the_session_does_not_exist",
+    "changed": "sessions.pane_changed_confirmation_needed_again",
+    "replaced": "sessions.longer_agent_was_attached",
+    "ambiguous": "sessions.target_is_not_unique",
+    "unverified": "sessions.claude_codex_not_recognized",
+    "nomux": "sessions.tmux_psmux_not_found",
+    "unknown": "sessions.state_unknown",
+    "checking": "sessions.checking",
 }
 SENDABLE = ("idle",)
 
 
 def state_message(state: str, detail: str = "") -> str:
-    base = STATE_TEXT.get(state, state)
-    return f"{base}（{detail}）" if detail and detail not in base else base
+    """Human text for a session state (STATE_TEXT holds catalog keys)."""
+    base = tr(STATE_TEXT.get(state, state))
+    return tr("sessions.text_2").format(base=base, detail=detail) if detail and detail not in base else base
 
 
 # ----------------------------------------------------------------------------- 线程里的阻塞步骤
 def resolve(mux: Mux, ses_vals: dict) -> tuple:
     """重新解析并核对目标窗格与 Agent。返回 (PaneInfo, kind)。失败抛 SessionError（带状态）。"""
     if not mux.available:
-        raise SessionError(f"没有找到 {mux.backend}", "nomux")
+        raise SessionError(tr("sessions.could_not_find").format(backend=mux.backend), "nomux")
     try:
         if not mux.has_session(ses_vals["session"]):
-            raise SessionError(f"会话「{ses_vals['session']}」已经不存在", "missing")
+            raise SessionError(tr("sessions.session_no_longer_exists_2").format(session=ses_vals["session"]), "missing")
         p = mux.verify_target(ses_vals["session"], ses_vals["window"], ses_vals["pane"], ses_vals["pane_id"])
     except MuxError as e:
         msg = str(e)
         state = "ambiguous" if "无法确定" in msg else ("changed" if "换成" in msg or "已经没有" in msg else "missing")
         raise SessionError(msg, state)
     if p.dead:
-        raise SessionError("窗格里的程序已经退出", "dead")
+        raise SessionError(tr("sessions.program_pane_has_exited"), "dead")
     ident = agent_identity(p)
     kind = ident["kind"]
     if not kind:
         raise SessionError(ident["why"], "unverified")
     if ses_vals.get("provider") and kind != ses_vals["provider"]:
-        raise SessionError(f"窗格里运行的是 {kind}，不是 {ses_vals['provider']}", "unverified")
+        raise SessionError(tr("sessions.the_pane_is_running_not").format(kind=kind, wanted=ses_vals["provider"]), "unverified")
     if not ses_vals.get("skip_identity"):
         why = identity_mismatch(ses_vals, p, ident)
         if why:
@@ -103,15 +105,15 @@ def identity_mismatch(ses_vals: dict, p: PaneInfo, ident: dict) -> str:
     """现在窗格里的 Agent 还是不是画布接入时的那一个？是 → 返回空串；不是 → 返回原因。
     会话名、窗口、窗格号、pane_id 都一样也不够（同名重建后全都会重复）：比的是进程。"""
     name = {"claude": "Claude", "codex": "Codex"}.get(ident["kind"], ident["kind"])
-    tail = "画布已停止往这里发送，右键这条链选择怎么继续。"
+    tail = tr("sessions.canvas_stopped_sending_here_right")
     if not ses_vals.get("agent_pid") and not ses_vals.get("pane_pid"):
-        return f"接入时没有记下 {name} 进程，无法确认还是原来那段对话。" + tail
+        return tr("sessions.process_was_recorded_attaching_so").format(name=name) + tail
     if ses_vals.get("pane_pid") and p.pid and p.pid != ses_vals["pane_pid"]:
-        return "窗格里的进程换了，会话可能被关闭后同名重建。" + tail
+        return tr("sessions.process_pane_changed_session_may") + tail
     if ses_vals.get("agent_pid") and ident["pid"] and ident["pid"] != ses_vals["agent_pid"]:
-        return f"{name} 重启过，或会话被重建。" + tail
+        return tr("sessions.was_restarted_session_was_recreated").format(name=name) + tail
     if ses_vals.get("agent_started") and ident["started"] and ident["started"] != ses_vals["agent_started"]:
-        return f"{name} 已不是原来那个进程。" + tail
+        return tr("sessions.longer_original_process").format(name=name) + tail
     return ""
 
 
@@ -136,13 +138,13 @@ def screen_of(mux: Mux, p: PaneInfo, provider: str, lines: int = HISTORY_LINES) 
 
 def refusal(s: scr.Screen) -> str:
     if s.state == "busy":
-        return "Agent 正在运行，等它结束再发。"
+        return tr("sessions.agent_running_wait_finish_before")
     if s.state == "approval":
-        return "Agent 在等你确认，请到终端里处理。"
+        return tr("sessions.agent_waiting_your_confirmation_handle")
     if s.state == "draft":
         d = s.draft.replace("\n", " ")
-        return f"终端输入框里有还没发出去的内容「{d[:30]}{'…' if len(d) > 30 else ''}」，请先发出或清掉。"
-    return "没有认出 Agent 的输入框，请到终端里看一下。"
+        return tr("sessions.terminal_input_still_holds_unsent").format(draft=f"{d[:30]}{'…' if len(d) > 30 else ''}")
+    return tr("sessions.could_find_agent_s_input")
 
 
 def lines_ran_together(sent: str, draft: str) -> bool:
@@ -204,7 +206,7 @@ def record_rows(rec) -> list:
     if rec is None:
         return None
     n = len(rec.turns)
-    return [(t.key, t.prompt, t.answer or ("（已中断）" if t.interrupted else ""),
+    return [(t.key, t.prompt, t.answer or (tr("sessions.interrupted") if t.interrupted else ""),
              t.complete, t.ts, turn_progress(t) if i >= n - 2 else None) for i, t in enumerate(rec.turns)]
 
 
@@ -268,7 +270,7 @@ def confirm_delivery(mux: Mux, vals: dict, p: PaneInfo, kind: str, sent: str, r0
             retried = True
             continue
         if time.time() - t0 > DELIVER_TIMEOUT:
-            raise SessionError("问题停在终端输入框里，还没发出去：在终端里按回车，或清掉后在画布上重发。", "draft")
+            raise SessionError(tr("sessions.question_stuck_terminal_input_was"), "draft")
         time.sleep(0.25)
 
 
@@ -307,7 +309,7 @@ def send_and_wait(mux: Mux, ses_vals: dict, text: str, progress, cancel, poll: f
         progress("newline:" + ses_vals["newline"])
         s = screen_of(mux, p, kind)
         if s.state not in SENDABLE:              # 探测之后输入框必须回到原样，否则不继续
-            raise SessionError("终端输入框没有恢复空白，没有发送，请到终端里看一下。", s.state)
+            raise SessionError(tr("sessions.terminal_input_did_return_empty"), s.state)
     sent = mux.paste(p, text, newline=ses_vals.get("newline") == "ctrlj")
     if mux.backend == "psmux" and multiline and "\n" not in sent:
         progress("flattened")
@@ -322,18 +324,17 @@ def send_and_wait(mux: Mux, ses_vals: dict, text: str, progress, cancel, poll: f
         if time.time() > deadline:
             if s2.draft:
                 break
-            raise SessionError("没有认出粘贴进去的内容，没有按回车。如果问题已在输入框里，"
-                               "直接在终端里按回车，回答会收回到这里。", s2.state)
+            raise SessionError(tr("sessions.could_recognize_pasted_text_so"), s2.state)
         time.sleep(0.15)
     if not _is_ours(s2.draft, sent):
-        raise SessionError("终端输入框里的内容和要发送的不一致，没有提交，请到终端里检查。", "draft")
+        raise SessionError(tr("sessions.terminal_input_match_what_was"), "draft")
     if "\n" in sent and lines_ran_together(sent, s2.draft):
-        raise SessionError("多行问题在输入框里连成了一行，没有提交，请到终端里检查或清掉。", "draft")
+        raise SessionError(tr("sessions.multi_line_question_collapsed_into"), "draft")
     wait_not_scrolling(mux, p, progress, cancel, poll)     # 回车之前：用户正在滚动查看就等他退出
     resolve(mux, ses_vals)                       # 回车之前再核对一次目标
     ready = screen_of(mux, p, kind, 120)
     if ready.state != "draft" or not _is_ours(ready.draft, sent):
-        raise SessionError("提交前终端输入框变了，没有提交，请到终端里检查。", ready.state)
+        raise SessionError(tr("sessions.terminal_input_changed_before_submitting"), ready.state)
     mux.submit(p)
     confirm_delivery(mux, ses_vals, p, kind, text, r0, progress, cancel)
     progress("delivered")
@@ -350,11 +351,11 @@ def steer_unsupported(backend: str) -> str:
     """不能中途插话的原因（空字符串 = 可以）。插话必须一次调用把整段放进去（Mux.paste_whole）：
     tmux 用括号粘贴，psmux 用 send-paste（Windows 实测 3.4.0 可用）。逐字输入永远不用。"""
     if backend not in ("tmux", "psmux"):
-        return "这个终端后端不能整段粘贴，不能插话：可以排队发送（答完后自动发）。"
+        return tr("sessions.terminal_backend_cannot_paste_whole")
     return ""
 
 
-NO_WHOLE_PASTE = "这个 psmux 不支持 send-paste（整段粘贴），插话需要它；没有往终端里输入任何字。可以排队发送，或升级 psmux。"
+NO_WHOLE_PASTE = "sessions.psmux_support_send_paste_whole"      # catalog key; translate where shown
 
 
 def _steer_seen(rec, text: str, r0: int) -> bool:
@@ -385,13 +386,13 @@ def steer_send(mux: Mux, ses_vals: dict, text: str, progress, cancel, poll: floa
             raise Cancelled()
         s = screen_of(mux, p, kind, 120)
         if s.state == "approval":
-            raise SessionError("终端里在等你确认，没有插话：先在终端里处理。", "approval")
+            raise SessionError(tr("sessions.terminal_waiting_your_confirmation_nothing"), "approval")
         if s.state != "busy":
-            raise SessionError("Agent 已经不忙了：改成正常发送。", s.state)
+            raise SessionError(tr("sessions.agent_longer_busy_sending_normally"), s.state)
         if not s.has_input:
-            raise SessionError("没有认出终端的输入框，没有插话。", "unknown")
+            raise SessionError(tr("sessions.could_find_terminal_input_nothing"), "unknown")
         if s.draft:
-            raise SessionError("终端输入框里已经有字，没有插话：先在终端里处理那段字。", "draft")
+            raise SessionError(tr("sessions.terminal_input_already_has_text"), "draft")
         if k + 1 < STEER_CHECKS:
             time.sleep(max(0.2, min(poll, 0.5)))
     rec = record_of(ses_vals, kind)
@@ -400,30 +401,30 @@ def steer_send(mux: Mux, ses_vals: dict, text: str, progress, cancel, poll: floa
         sent = mux.paste_whole(p, text)
     except MuxError as e:
         if mux.backend == "psmux":
-            raise SessionError(f"{NO_WHOLE_PASTE}（{str(e)[:80]}）", "unsupported")
+            raise SessionError(tr("sessions.text_3").format(why=tr(NO_WHOLE_PASTE), err=str(e)[:80]), "unsupported")
         raise
     deadline = time.time() + 5
     prev = None
     while True:
         s2 = screen_of(mux, p, kind, 120)
         if s2.state == "approval":
-            raise SessionError("粘贴时终端里冒出了确认框，没有按回车。插话的字留在输入框里，请到终端里处理。", "pasted")
+            raise SessionError(tr("sessions.confirmation_dialog_appeared_terminal_while"), "pasted")
         if s2.draft and s2.draft == prev:
             break
         prev = s2.draft or None
         if time.time() > deadline:
-            raise SessionError("没有在输入框里认出插话的内容，没有按回车，请到终端里看一下。", "pasted")
+            raise SessionError(tr("sessions.could_recognize_interjection_input_enter"), "pasted")
         time.sleep(0.15)
     if not _is_ours(s2.draft, sent):
-        raise SessionError("终端输入框里的内容和插话不一致，没有按回车，请到终端里检查。", "pasted")
+        raise SessionError(tr("sessions.terminal_input_match_interjection_enter"), "pasted")
     wait_not_scrolling(mux, p, progress, cancel, poll)
     resolve(mux, ses_vals)                           # 回车之前再核对一次目标
     ready = screen_of(mux, p, kind, 120)
     # 粘贴之后的失败一律报 "pasted"：字可能留在输入框里，界面不能再把这句改成正常发送（会发两遍）
     if ready.state == "approval" or not _is_ours(ready.draft, sent):
-        raise SessionError("按回车之前终端变了（确认框或输入框内容），没有按回车，请到终端里检查。", "pasted")
+        raise SessionError(tr("sessions.terminal_changed_before_enter_was"), "pasted")
     if ready.state not in ("busy", "draft"):
-        raise SessionError("按回车之前终端状态变了，没有按回车。插话的字留在输入框里。", "pasted")
+        raise SessionError(tr("sessions.terminal_state_changed_before_enter"), "pasted")
     mux.submit(p)
     t0 = time.time()
     while time.time() - t0 < STEER_CONFIRM:
@@ -442,7 +443,7 @@ def steer_send(mux: Mux, ses_vals: dict, text: str, progress, cancel, poll: floa
         return {"ok": True, "how": "record"}
     s4 = screen_of(mux, p, kind, 120)
     if s4.draft and _is_ours(s4.draft, sent):
-        raise SessionError("插话还停在终端输入框里（没有重按回车）：在终端里按回车，或清掉。", "pasted")
+        raise SessionError(tr("sessions.interjection_still_sitting_terminal_input"), "pasted")
     return {"ok": True, "how": "unconfirmed"}
 
 
@@ -462,7 +463,7 @@ def wait_turn(mux: Mux, ses_vals: dict, kind: str, key: str, n0: int, progress, 
         if cancel():
             raise Cancelled()
         if max_wait and time.time() - t0 > max_wait:
-            raise SessionError("等待超时。Agent 可能还在运行，稍后点「同步」收回回答。", "busy")
+            raise SessionError(tr("sessions.timed_out_waiting_agent_may"), "busy")
         p, _ = resolve(mux, ses_vals)
         s = screen_of(mux, p, kind)
         if s.state in ("busy", "approval") and s.state != last_state:
@@ -497,7 +498,7 @@ def wait_turn(mux: Mux, ses_vals: dict, kind: str, key: str, n0: int, progress, 
                 last_sig = sig
                 if stable >= 1:
                     si, _st = s.turn_for(key, after=max(0, n0 - 1) if not resumed else 0)
-                    ans = t.answer or ("（已中断）" if t.interrupted else "")
+                    ans = t.answer or (tr("sessions.interrupted") if t.interrupted else "")
                     return {"answer": ans, "error": bool(ERROR_ANSWER.match(ans)), "tools": t.tools, "index": si,
                             "interrupted": t.interrupted,
                             "key": t.key or key, "tindex": ti, "bind": rec.session_id, "turns": _turn_rows(s),
@@ -506,7 +507,7 @@ def wait_turn(mux: Mux, ses_vals: dict, kind: str, key: str, n0: int, progress, 
             time.sleep(poll)
             continue
         if rec is not None and time.time() - t0 >= ECHO_TIMEOUT:
-            raise SessionError("Agent 的记录里没有找到这次提问，请到终端里核对；之后出现的回答会自动同步。", "unknown")
+            raise SessionError(tr("sessions.question_was_found_agent_s"), "unknown")
         if rec is not None:
             last_state = s.state                   # 记录还没写到这一问：再等等，先不读屏
             time.sleep(poll)
@@ -524,7 +525,7 @@ def wait_turn(mux: Mux, ses_vals: dict, kind: str, key: str, n0: int, progress, 
                 return {"answer": ans, "error": err, "tools": turn.used_tools(), "index": i, "key": turn.key or key,
                         "turns": _turn_rows(s)}
         if turn is None and s.state == "idle" and time.time() - t0 > ECHO_TIMEOUT:
-            raise SessionError("终端里没有出现这条提问，请到终端里看一下。", "unknown")
+            raise SessionError(tr("sessions.question_did_appear_terminal_please"), "unknown")
         time.sleep(poll)
 
 
@@ -666,7 +667,7 @@ def read_history(mux: Mux, p: PaneInfo, kind: str, chain_keys: list, pointer_key
     trn = record_of(vals, kind) if vals and vals.get("transcript_id") else None
     if trn is not None and first_tindex is not None and 0 <= first_tindex <= len(trn.turns):
         # 链上最早一轮在记录里的位置是已知的：它之前的就是可以补的历史，不用按文字去猜
-        rows = [(t.prompt, t.answer or "（没有文字回答）") for t in trn.turns[:first_tindex]]
+        rows = [(t.prompt, t.answer or tr("sessions.no_text_answer")) for t in trn.turns[:first_tindex]]
         return {"rows": rows, "times": [t.ts for t in trn.turns[:len(rows)]],
                 "source": "transcript", "path": trn.path, "note": ""}
     if trn is None:
@@ -675,20 +676,20 @@ def read_history(mux: Mux, p: PaneInfo, kind: str, chain_keys: list, pointer_key
         trn = transcripts.find(kind, p.path, [t.key for t in done], hint)
     note = ""
     if trn is not None:
-        rows = [(t.prompt, t.answer or "（没有文字回答）") for t in trn.turns]
+        rows = [(t.prompt, t.answer or tr("sessions.no_text_answer")) for t in trn.turns]
         keys = [t.key for t in trn.turns]
         if s.turns and not s.turns[-1].complete and keys and transcripts.same_key(keys[-1], s.turns[-1].key):
             rows, keys = rows[:-1], keys[:-1]     # 正在进行的那一轮：结束后由同步接上
         source, path = "transcript", trn.path
     else:
-        rows = [(t.prompt, t.outcome()[0] or "（没有认出回答）") for t in done]
+        rows = [(t.prompt, t.outcome()[0] or tr("sessions.answer_not_recognized")) for t in done]
         keys = [t.key for t in done]
         source, path = "screen", ""
-        note = "没有找到会话记录，只列出终端里还能看到的轮次"
+        note = tr("sessions.transcript_found_listing_only_turns")
     if pointer_key:
         end = transcripts.position_key(keys, pointer_key)
         if end < 0:
-            raise SessionError("会话记录里找不到这条链的最后一轮，没有导入。", "unknown")
+            raise SessionError(tr("sessions.last_turn_chain_was_found"), "unknown")
     else:
         end = len(keys) - 1
     expected = end - len(chain_keys) + 1
@@ -753,27 +754,26 @@ def restart_agent(mux: Mux, vals: dict, wait: float = 25.0) -> dict:
     p, kind = resolve(mux, vals)
     s = screen_of(mux, p, kind)
     if s.state not in SENDABLE:
-        raise SessionError(f"{state_message(s.state)}：Agent 空闲时才能重新启动。", s.state)
+        raise SessionError(tr("sessions.agent_only_restarted_while_idle").format(state=state_message(s.state)), s.state)
     done = [t for t in s.turns if t.complete]
     ident = agent_identity(p)
     cmd = agent_cmdline(ident["pid"])
     hint = bound_transcript_id(kind, p.path, ident, cmd)
     trn = transcripts.find(kind, p.path, [t.key for t in done], hint)
     if trn is None or not trn.session_id:
-        raise SessionError("没有找到这段对话的会话记录，没有重新启动。"
-                           "可以在终端里退出后用 resume 恢复，再点「同步」。", "unknown")
+        raise SessionError(tr("sessions.could_find_conversation_s_transcript"), "unknown")
     exe = agent_exe(kind)
     if not exe:
-        raise SessionError(f"没有找到 {kind} 命令", "unverified")
+        raise SessionError(tr("sessions.could_not_find_the_command").format(kind=kind), "unverified")
     argv = resume_argv(kind, exe, trn.session_id, cmd)
     p, _ = resolve(mux, vals)
     last_screen = screen_of(mux, p, kind)
     if last_screen.state not in SENDABLE or [t.key for t in last_screen.turns] != [t.key for t in s.turns]:
-        raise SessionError("终端有了新的输入或活动，请等空闲后重试。", last_screen.state)
+        raise SessionError(tr("sessions.terminal_has_new_input_activity"), last_screen.state)
     try:
         mux.respawn(p, trn.cwd or p.path, argv)
     except MuxError as e:
-        raise SessionError(f"没能在窗格里重新启动（{e}）。可以在终端里退出后运行：{' '.join(argv)}", "unknown")
+        raise SessionError(tr("sessions.could_restart_pane_you_exit").format(err=e, cmd=' '.join(argv)), "unknown")
     deadline, prev, verified_pid = time.time() + wait, None, 0
     while time.time() < deadline:
         time.sleep(0.5)
@@ -798,12 +798,11 @@ def restart_agent(mux: Mux, vals: dict, wait: float = 25.0) -> dict:
                 last = last_complete(s2.turns)
                 return {"pane_pid": p2.pid, "agent_pid": ident2["pid"], "agent_started": ident2["started"],
                         "last_key": s2.turns[last].key if last >= 0 else "", "last_index": last,
-                        "state": "idle", "detail": "空闲", "note": "", "transcript_id": trn.session_id}
+                        "state": "idle", "detail": tr("agentscreen.idle"), "note": "", "transcript_id": trn.session_id}
             prev = sig
         elif s2.state in ("approval", "draft", "unknown"):
             prev = None
-    raise SessionError("已重新启动，但 Agent 还没回到空闲，请到终端里看一下；"
-                       "处理好后右键选「这还是同一段对话」。", "replaced")
+    raise SessionError(tr("sessions.restarted_but_agent_has_returned"), "replaced")
 
 
 # ----------------------------------------------------------------------------- 顺便问一句 / 一次性分叉（0.6.1）
@@ -861,15 +860,15 @@ def fork_context(rec, question: str) -> str:
     这个只留给"没有原生分叉"的情况备用。"""
     parts, used = [], 0
     for t in reversed(rec.turns if rec is not None else []):
-        piece = f"【我】{t.prompt}\n【你】{t.answer or '（没有文字回答）'}\n"
+        piece = tr("sessions.me_you").format(q=t.prompt, a=t.answer or tr("sessions.no_text_answer"))
         if used + len(piece) > FORK_CONTEXT_CHARS and parts:
             break
         parts.append(piece[-FORK_CONTEXT_CHARS:])
         used += len(piece)
     if not parts:
         return question
-    return ("下面是我们在这个项目里到目前为止的对话（供参考，只读）：\n\n" + "\n".join(reversed(parts))
-            + "\n——\n现在请只回答下面这一个问题（这是一次性的提问，回答完就结束）：\n" + question)
+    return (tr("sessions.here_our_conversation_project_so") + "\n\n" + "\n".join(reversed(parts))
+            + tr("sessions.now_answer_only_single_question") + "\n" + question)
 
 
 class _NoBtw(Exception):
@@ -885,7 +884,7 @@ def _popen(kind, argv, workdir):
                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                 creationflags=flags)
     except OSError as e:
-        raise SessionError(f"启动 {kind} 失败：{e}", "unknown")
+        raise SessionError(tr("sessions.failed_to_start").format(kind=kind, err=e), "unknown")
 
 
 def _run_once(proc, stdin_text: str, cancel, timeout: float, what: str):
@@ -898,7 +897,7 @@ def _run_once(proc, stdin_text: str, cancel, timeout: float, what: str):
                 raise Cancelled()
             if time.time() - t0 > timeout:
                 proc.kill()
-                raise SessionError(f"{what}等了 {int(timeout // 60)} 分钟还没有回答，已经停止。", "busy")
+                raise SessionError(tr("sessions.waited_minutes_without_answer_was").format(what=what, n=int(timeout // 60)), "busy")
             try:
                 o, e_ = proc.communicate(stdin_text.encode("utf-8") if first else None, timeout=0.5)
                 out, err = o or b"", e_ or b""
@@ -941,25 +940,25 @@ def _side_question(exe, tid, cmd, workdir, question, progress, cancel) -> str:
         try:
             send({"type": "control_request", "request_id": init_id, "request": {"subtype": "initialize"}})
         except OSError:
-            raise _NoBtw("进程没有接收输入")
+            raise _NoBtw(tr("sessions.process_did_accept_input"))
 
         def ask():
             try:
                 send({"type": "control_request", "request_id": ask_id,
                       "request": {"subtype": "side_question", "question": question}})
             except OSError:
-                raise _NoBtw("进程没有接收输入")
+                raise _NoBtw(tr("sessions.process_did_accept_input"))
         while True:
             if cancel():
                 raise Cancelled()
             if time.time() - t0 > BTW_TIMEOUT:
-                raise _NoBtw("超时")
+                raise _NoBtw(tr("sessions.timed_out"))
             try:
                 ln = lines.get(timeout=0.3)
             except queue.Empty:
                 continue
             if ln is None:                                    # 进程结束了还没有答案
-                raise _NoBtw(("".join(errbuf).strip()[-300:]) or "进程提前结束")
+                raise _NoBtw(("".join(errbuf).strip()[-300:]) or tr("sessions.the_process_ended_early"))
             try:
                 obj = json.loads(ln)
             except ValueError:
@@ -975,11 +974,11 @@ def _side_question(exe, tid, cmd, workdir, question, progress, cancel) -> str:
             if rid != ask_id:
                 continue
             if r.get("subtype") != "success":
-                raise _NoBtw(str(r.get("error") or "出错"))
+                raise _NoBtw(str(r.get("error") or tr("canvas.error_2")))
             body = r.get("response") or {}
             text = (body.get("response") if isinstance(body, dict) else body) or ""
             if not isinstance(text, str) or not text.strip():
-                raise _NoBtw("空回答")
+                raise _NoBtw(tr("sessions.empty_answer"))
             return text.strip()
     finally:
         try:
@@ -1005,9 +1004,9 @@ def run_fork(vals: dict, workdir: str, question: str, progress, cancel, mode: st
     diag.log("btw.run", kind=kind, mode=mode, exe=exe or "-", tid=(tid or "-")[:8],
              workdir_ok=bool(workdir and os.path.isdir(workdir)), chars=len(question))
     if not exe:
-        raise SessionError(f"没有找到 {kind} 命令", "unverified")
+        raise SessionError(tr("sessions.could_not_find_the_command").format(kind=kind), "unverified")
     if not tid:
-        raise SessionError("还没找到这段对话的会话记录，点「同步」后再试。", "unknown")
+        raise SessionError(tr("sessions.conversation_s_transcript_has_been"), "unknown")
     cmd = agent_cmdline(vals.get("agent_pid") or 0) if vals.get("agent_pid") else ""
     note = ""
     if kind == "claude" and mode == "btw":
@@ -1016,7 +1015,7 @@ def run_fork(vals: dict, workdir: str, question: str, progress, cancel, mode: st
                     "error": False, "via": "btw"}
         except _NoBtw as e:
             diag.log("btw.fallback", reason=str(e)[-400:])
-            note = "（顺便问没有回答，已改用完整分叉）\n\n"
+            note = tr("sessions.side_question_returned_answer_using") + "\n\n"
     out_file = ""
     if kind == "codex":
         import tempfile
@@ -1025,7 +1024,7 @@ def run_fork(vals: dict, workdir: str, question: str, progress, cancel, mode: st
     proc = _popen(kind, fork_argv(kind, exe, tid, cmd, out_file, mode="fork"), workdir)
     progress("started")
     try:
-        rc, text, tail = _run_once(proc, question, cancel, FORK_TIMEOUT, "分叉")
+        rc, text, tail = _run_once(proc, question, cancel, FORK_TIMEOUT, tr("sessions.branch"))
     finally:
         if kind == "codex":
             try:
@@ -1047,12 +1046,12 @@ def run_fork(vals: dict, workdir: str, question: str, progress, cancel, mode: st
             if isinstance(obj, dict):
                 text = str(obj.get("result") or "").strip()
                 if obj.get("is_error"):
-                    return {"answer": note + (text or tail or "（分叉出错，没有回答）"), "error": True, "via": "fork"}
+                    return {"answer": note + (text or tail or tr("sessions.the_fork_failed_no_answer")), "error": True, "via": "fork"}
         except ValueError:
             pass
     if rc != 0 and not text:
-        raise SessionError(f"{kind} 分叉失败（退出码 {rc}）" + (f"：{tail}" if tail else ""), "unknown")
-    return {"answer": note + (text or "（没有文字回答）"), "error": bool(rc), "via": "fork"}
+        raise SessionError(tr("sessions.fork_failed_exit_code").format(kind=kind, rc=rc) + (tr("sessions.text_4").format(why=tail) if tail else ""), "unknown")
+    return {"answer": note + (text or tr("sessions.no_text_answer")), "error": bool(rc), "via": "fork"}
 
 
 def _turn_rows(s: scr.Screen) -> list:
@@ -1111,11 +1110,11 @@ class SessionManager(QObject):
             ses.tindex, ses.aligned = -1, sid      # 新的一段（/clear）：里面的轮次都是之后发生的
             for n in self.store.session_chain(ses.id)[1:]:
                 if n.meta.get("live") and n.status == PENDING:   # 旧的一段里没等到结束的那一轮
-                    n.status, n.answer = ERROR, "（终端里换了一段对话，没有等到回答）"
+                    n.status, n.answer = ERROR, tr("sessions.conversation_changed_terminal_answer_was")
                     n.meta.pop("live", None)
                     n.meta.pop("waiting", None)
                     self.node_changed.emit(n.id)
-            self.notice.emit(f"{ses.provider_label} 换了一段对话，之后的轮次接在这条链后面")
+            self.notice.emit(tr("sessions.switched_another_conversation_later_turns").format(provider=ses.provider_label))
         elif ses.created_by_app and not self.chain_keys(ses.id):
             ses.tindex, ses.aligned = -1, sid      # 本程序新建、还没有轮次
         else:
@@ -1191,7 +1190,7 @@ class SessionManager(QObject):
             if not gap:
                 continue
             new = self.store.insert_after(ses.id, a.id,
-                                          [(rec[k][1], rec[k][2] or "（没有文字回答）") for k in gap], {"tid": tid})
+                                          [(rec[k][1], rec[k][2] or tr("sessions.no_text_answer")) for k in gap], {"tid": tid})
             for k, n in zip(gap, new):
                 n.meta["tindex"] = k
                 self.node_changed.emit(n.id)
@@ -1230,7 +1229,7 @@ class SessionManager(QObject):
             self.store.nodes.pop(replace.id, None)
         self._set_answer(d, row, i, tid)
         if not row[2]:
-            d.answer = "（没有文字回答）"
+            d.answer = tr("sessions.no_text_answer")
         d.status = ERROR if ERROR_ANSWER.match(d.answer) else DONE
         d.meta["delivered"] = True
         for k in ("error", "queue", "from_queue"):
@@ -1260,16 +1259,16 @@ class SessionManager(QObject):
         """列出会话里的窗格及核对结果：[(PaneInfo, kind, 依据)]。"""
         mux = self.default_mux(socket)
         if not mux.available:
-            raise SessionError("没有找到 tmux / psmux，可以在「设置 → Agent」里指定路径。", "nomux")
+            raise SessionError(tr("sessions.tmux_psmux_was_found_you"), "nomux")
         if not mux.has_session(session):
-            raise SessionError(f"没有叫「{session}」的会话", "missing")
+            raise SessionError(tr("sessions.no_session_named").format(session=session), "missing")
         return [(p,) + pane_agent(p) for p in mux.list_panes(session)]
 
     def list_sessions(self, socket: str = "") -> list:
         """[(会话名, 在跑的 Agent 种类或空串)]，给"接入"对话框的下拉列表用（工作线程里调用）。"""
         mux = self.default_mux(socket)
         if not mux.available:
-            raise SessionError("没有找到 tmux / psmux，可以在「设置 → Agent」里指定路径。", "nomux")
+            raise SessionError(tr("sessions.tmux_psmux_was_found_you"), "nomux")
         out = []
         table = None
         for name in mux.list_sessions():
@@ -1361,7 +1360,7 @@ class SessionManager(QObject):
             p, kind = resolve(mux, vals)
             res = read_history(mux, p, kind, keys, last, vals, first)
             if preview is not None and (res["path"] != preview["path"] or res["rows"][:start + 1] != preview["rows"][:start + 1]):
-                raise SessionError("预览的起点已经变化，请重新选择历史轮次。", "changed")
+                raise SessionError(tr("sessions.preview_starting_point_changed_please"), "changed")
             return res
 
         def ok(res):
@@ -1369,7 +1368,7 @@ class SessionManager(QObject):
             if s is None:
                 return
             if self.chain_keys(sid) != keys:
-                msg = "导入期间链上有了变化，没有导入。请再选一次。"
+                msg = tr("sessions.chain_changed_during_import_so")
                 self.notice.emit(msg)
                 if fail:
                     fail(msg)
@@ -1381,7 +1380,7 @@ class SessionManager(QObject):
                     n.meta.update({"tindex": max(0, start) + k, "tid": s.transcript_id})
             for n in nodes:
                 self.node_changed.emit(n.id)
-            self.notice.emit(f"已导入 {len(nodes)} 轮历史" if nodes else "没有更早的历史")
+            self.notice.emit(tr("sessions.imported_turns_of_history").format(n=len(nodes)) if nodes else tr("sessions.no_earlier_history"))
             self.changed.emit(sid)
             if done:
                 done(nodes)
@@ -1433,7 +1432,7 @@ class SessionManager(QObject):
             s.state, s.state_detail, s.checked = r["state"], r["detail"], time.time()
             self.store.changed("node", None)
             self.changed.emit(sid)
-            self.notice.emit(r["note"] or f"已重新启动 {s.provider_label}")
+            self.notice.emit(r["note"] or tr("sessions.restarted").format(label=s.provider_label))
             if done:
                 done(r)
 
@@ -1450,17 +1449,17 @@ class SessionManager(QObject):
         if pane_target:
             hits = [t for t in found if f"{t[0].window}.{t[0].pane}" == pane_target]
             if len(hits) != 1:
-                raise SessionError(f"会话「{session}」里没有窗格 {pane_target}", "changed")
+                raise SessionError(tr("sessions.session_has_no_pane").format(session=session, target=pane_target), "changed")
             if not hits[0][1]:
-                raise SessionError(f"窗格 {pane_target} 里没有运行 Claude / Codex：{hits[0][2]}", "unverified")
+                raise SessionError(tr("sessions.pane_running_claude_codex").format(target=pane_target, why=hits[0][2]), "unverified")
             p, kind, _ = hits[0]
         elif len(agents) == 1:
             p, kind, _ = agents[0]
         elif not agents:
-            raise SessionError(f"会话「{session}」里没有正在运行的 Claude / Codex"
-                               + (f"：{found[0][2]}" if len(found) == 1 else ""), "unverified")
+            raise SessionError(tr("sessions.running_claude_codex_session").format(session=session)
+                               + (tr("sessions.text_4").format(why=found[0][2]) if len(found) == 1 else ""), "unverified")
         else:
-            raise SessionError(f"会话「{session}」里有 {len(agents)} 个窗格在运行 Agent，请选择一个", "ambiguous")
+            raise SessionError(tr("sessions.session_has_panes_running_agent").format(session=session, n=len(agents)), "ambiguous")
         return p, kind
 
     def prepare_attach(self, session: str, pane_target: str = "", socket: str = "") -> AgentSession:
@@ -1494,17 +1493,17 @@ class SessionManager(QObject):
         """新建会话并在里面启动交互式 Claude / Codex（不加任何跳过权限的参数）。"""
         from .agents import REGISTRY, candidate_paths
         if provider not in ("claude", "codex"):
-            raise SessionError("请选择 Claude 或 Codex", "unknown")
+            raise SessionError(tr("sessions.please_choose_claude_or_codex"), "unknown")
         mux = self.default_mux(socket)
         if not mux.available:
-            raise SessionError("没有找到 tmux / psmux，可以在「设置 → Agent」里指定路径。", "nomux")
+            raise SessionError(tr("sessions.tmux_psmux_was_found_you"), "nomux")
         if command is None:
             info = REGISTRY.infos.get(provider)
             path = info.path if info is not None and info.path else ""
             if not path:
                 path = next((c for c in candidate_paths(provider) if os.path.isfile(c)), "")
             if not path:
-                raise SessionError(f"没有找到 {provider} 命令", "unverified")
+                raise SessionError(tr("sessions.could_not_find_the_command").format(kind=provider), "unverified")
             command = [path]
             if provider == "claude":
                 # 事先定好会话 id：记录文件从第一问起就是这一份，不用再猜
@@ -1527,7 +1526,7 @@ class SessionManager(QObject):
                 break
             time.sleep(0.15)
         if kind != provider:
-            raise SessionError(f"新会话「{name}」已建立，但没有认出 {provider}，请到终端里看一下。", "unverified")
+            raise SessionError(tr("sessions.session_was_created_but_was").format(name=name, provider=provider), "unverified")
         ses = AgentSession("as_" + uuid.uuid4().hex[:10], mux.backend, name, provider, p.window, p.pane, p.pane_id,
                            workdir, socket, created_by_app=True)
         bind_identity(ses, p)
@@ -1574,7 +1573,7 @@ class SessionManager(QObject):
             if then:
                 then(s)
 
-        ses.state, ses.state_detail = ("checking", "正在核对…") if ses.state == "unknown" else (ses.state,
+        ses.state, ses.state_detail = ("checking", tr("sessions.checking")) if ses.state == "unknown" else (ses.state,
                                                                                               ses.state_detail)
         self._checks[sid] = run_task(tagged(lambda *_: check_session(mux, vals)), done, fail)
 
@@ -1629,7 +1628,7 @@ class SessionManager(QObject):
                 continue             # 还没出现在记录里（或者只找到更早的同一句话）
             if not turns[idx][3]:
                 return 0             # 还没结束：后面的轮次也先不接
-            n.status, n.answer = DONE, turns[idx][2] or "（没有认出回答，请到终端里查看）"
+            n.status, n.answer = DONE, turns[idx][2] or tr("sessions.answer_recognized_check_terminal")
             n.meta.pop("stopped", None)
             n.meta["index"] = idx
             ses.last_key, ses.last_index = turns[idx][0], idx
@@ -1642,7 +1641,7 @@ class SessionManager(QObject):
                 # 记录对不上（/clear、滚屏历史被截断……）：不猜，只从现在开始跟踪
                 if turns:
                     ses.last_key, ses.last_index = turns[-1][0], len(turns) - 1
-                ses.state_detail = "终端记录与画布对不上，从现在开始跟踪"
+                ses.state_detail = tr("sessions.terminal_transcript_longer_matches_canvas")
                 return 0
             start = idx + 1
         added = 0
@@ -1654,14 +1653,14 @@ class SessionManager(QObject):
                 ses.last_key, ses.last_index = key, i       # 用户在画布上删掉的那一轮：跳过
                 continue
             # 用户在画布上留着草稿 / 排队的消息：终端轮次插在它们前面，它们保持在链尾
-            n = self._add_turn(ses, prompt or "（终端里的一轮）", DONE,
-                               final or "（没有认出回答，请到终端里查看）")
+            n = self._add_turn(ses, prompt or tr("sessions.a_turn_from_the_terminal"), DONE,
+                               final or tr("sessions.answer_recognized_check_terminal"))
             n.meta = {"key": key, "index": i, "unplaced": True}
             ses.last_key, ses.last_index = key, i
             added += 1
             self.node_changed.emit(n.id)
         if added:
-            self.notice.emit(f"已同步终端里的 {added} 轮对话")
+            self.notice.emit(tr("sessions.synced_turns_from_the_terminal").format(n=added))
         if added or recovered:
             self.store.changed("node", None)
         return added + recovered
@@ -1678,9 +1677,9 @@ class SessionManager(QObject):
                 ses.tindex = pos if pos >= 0 else (done[-1] if done else -1)
             ses.aligned = tid
             if fixed:
-                self.notice.emit(f"已补全 {fixed} 个节点的回答")
+                self.notice.emit(tr("sessions.filled_in_node_answers").format(n=fixed))
             if inserted:
-                self.notice.emit(f"已补上漏掉的 {inserted} 轮终端对话")
+                self.notice.emit(tr("sessions.added_missing_terminal_turns").format(n=inserted))
             changed += fixed + inserted
             chain = self.store.session_chain(ses.id)
             tail = chain[-1]
@@ -1702,7 +1701,7 @@ class SessionManager(QObject):
             self._set_answer(n, rec[ti], ti, tid)
             n.meta.pop("stopped", None)
             if not rec[ti][2]:
-                n.status, n.answer = DONE, "（没有文字回答）"
+                n.status, n.answer = DONE, tr("sessions.no_text_answer")
             ses.tindex, ses.last_key = ti, rec[ti][0]
             changed += 1
             self.node_changed.emit(n.id)
@@ -1715,7 +1714,7 @@ class SessionManager(QObject):
                 dup = next((n for n in chain[1:-1] if n.meta.get("tindex") == i and n.meta.get("tid") == tid), None)
                 if dup is not None and dup.origin == "terminal":
                     self._adopt(draft, rec[i], i, tid, replace=dup)
-                    self.notice.emit("这个草稿其实已发出，已和终端里的那一轮合并")
+                    self.notice.emit(tr("sessions.draft_was_actually_sent_was"))
                     changed += 1
                     draft = None
         added = 0
@@ -1737,7 +1736,7 @@ class SessionManager(QObject):
                 self.finish_live(live, prog)
                 self._set_answer(live, rec[i], i, tid)
                 if live.status == PENDING:
-                    live.status, live.answer = DONE, final or "（没有文字回答）"
+                    live.status, live.answer = DONE, final or tr("sessions.no_text_answer")
                 for k in ("live", "waiting"):
                     live.meta.pop(k, None)
                 ses.tindex, ses.last_key = i, key
@@ -1753,7 +1752,7 @@ class SessionManager(QObject):
                     n, draft = draft, None                  # 画布以为没发出去的草稿：就是这一轮
                     n.meta.pop("error", None)
                 else:
-                    n = self._add_turn(ses, prompt or "（终端里的一轮）", PENDING)
+                    n = self._add_turn(ses, prompt or tr("sessions.a_turn_from_the_terminal"), PENDING)
                     n.meta = {"key": key}
                 n.status = PENDING
                 for k in ("queue", "from_queue"):
@@ -1769,7 +1768,7 @@ class SessionManager(QObject):
                 break
             if draft is not None and draft.id in self.store.nodes and self._sent_draft_turn(draft, rec, i) == i:
                 self._adopt(draft, rec[i], i, tid)           # 画布以为没发出去的草稿：回答收回到它身上
-                self.notice.emit("这个草稿其实已发出，回答已收回")
+                self.notice.emit(tr("sessions.draft_was_actually_sent_answer"))
                 ses.tindex, ses.last_key = i, key
                 draft = None
                 changed += 1
@@ -1777,7 +1776,7 @@ class SessionManager(QObject):
             if key and key in ses.skip_keys:
                 ses.tindex, ses.last_key = i, key
                 continue
-            n = self._add_turn(ses, prompt or "（终端里的一轮）", DONE, final or "（没有文字回答）")
+            n = self._add_turn(ses, prompt or tr("sessions.a_turn_from_the_terminal"), DONE, final or tr("sessions.no_text_answer"))
             n.meta = {"key": key, "tindex": i, "tid": tid}
             if prog and prog.get("done") and (prog.get("n") or prog.get("steers")):
                 n.meta["process"] = prog
@@ -1785,7 +1784,7 @@ class SessionManager(QObject):
             added += 1
             self.node_changed.emit(n.id)
         if added:
-            self.notice.emit(f"已同步终端里的 {added} 轮对话")
+            self.notice.emit(tr("sessions.synced_turns_from_the_terminal").format(n=added))
         if added or changed:
             self.store.changed("node", None)
         return added + changed
@@ -1810,9 +1809,9 @@ class SessionManager(QObject):
                         f.write(im.png)
                     files.append((path, (im.label or "").replace("\n", " ")))
         if files:
-            lines = [f"[附图 {i + 1}] {p}" + (f"  （{lab}）" if lab else "") for i, (p, lab) in enumerate(files)]
-            text = (text or "请看附图。") + "\n\n" + "\n".join(lines) + \
-                "\n（以上是图片文件，请打开查看；红色笔迹是我圈出的重点。）"
+            lines = [tr("sessions.attachment").format(i=i + 1, path=p) + (tr("sessions.text").format(label=lab) if lab else "") for i, (p, lab) in enumerate(files)]
+            text = (text or tr("sessions.see_the_attached_images")) + "\n\n" + "\n".join(lines) + \
+                tr("sessions.above_image_files_open_them")
         node.meta["files"] = [p for p, _ in files]
         return text
 
@@ -1826,15 +1825,15 @@ class SessionManager(QObject):
         first = block[0] if block else None
         if (tail is not node and first is not node) or node.status not in (DRAFT, ERROR):
             # 链尾，或者排队消息里的第一条（后面还排着别的）
-            self._fail_node(node, "只能从链尾发送。")
+            self._fail_node(node, tr("sessions.only_send_end_chain"))
             return False
         if self.busy(ses.id):
-            self._fail_node(node, "上一轮还没结束，等它答完再发。", keep_draft=True)
+            self._fail_node(node, tr("sessions.previous_turn_finished_wait_its"), keep_draft=True)
             return False
         try:
             text = self.prepare_text(node)
         except OSError as e:
-            self._fail_node(node, f"附图写入失败：{e}", keep_draft=True)
+            self._fail_node(node, tr("sessions.failed_to_write_the_attachment").format(err=e), keep_draft=True)
             return False
         node.status, node.answer = PENDING, ""
         node.meta.update({"key": scr.echo_key(text), "delivered": False, "sent_at": time.time(), "sent": text, "sent_prompt": node.prompt})
@@ -1858,7 +1857,7 @@ class SessionManager(QObject):
             return
         if ses.queue_paused != why:
             ses.queue_paused = why
-            self.notice.emit(f"排队的消息暂停发送：{why}")
+            self.notice.emit(tr("sessions.queued_messages_paused").format(why=why))
             self.changed.emit(sid)
             for n in self.store.queue_of(sid):
                 self.node_changed.emit(n.id)
@@ -1890,10 +1889,10 @@ class SessionManager(QObject):
             self._idle_seen[sid] = 0
             return
         if prev is not None and prev.origin != "session" and prev.status == ERROR:
-            self.pause_queue(sid, "停止等待了上一轮" if prev.meta.get("stopped") else "上一轮出错了")
+            self.pause_queue(sid, tr("sessions.stopped_waiting_previous_turn") if prev.meta.get("stopped") else tr("sessions.the_previous_turn_failed"))
             return
         if prev is not None and prev.meta.get("interrupted"):
-            self.pause_queue(sid, "上一轮被中断了")
+            self.pause_queue(sid, tr("sessions.the_previous_turn_was_interrupted"))
             return
         self._idle_seen[sid] = self._idle_seen.get(sid, 0) + 1
         if self._idle_seen[sid] < self.QUEUE_IDLE_CHECKS:
@@ -1917,16 +1916,16 @@ class SessionManager(QObject):
         """现在不能插话的原因（空字符串 = 可以）。"""
         ses = self.store.sessions.get(sid)
         if ses is None:
-            return "会话已经不在画布上"
+            return tr("sessions.session_longer_canvas")
         why = steer_unsupported(self.mux_for(ses).backend)
         if why:
             return why
         if sid in self._no_whole_paste:
-            return NO_WHOLE_PASTE
+            return tr(NO_WHOLE_PASTE)
         if self.running_node(sid) is None:
-            return "Agent 没有在答：直接发送就行"
+            return tr("sessions.agent_answering_just_send_normally")
         if sid in self._steers:
-            return "上一句插话还在送进去"
+            return tr("sessions.previous_interjection_still_being_delivered")
         return ""
 
     def steer(self, sid: str, text: str, done=None, fail=None) -> bool:
@@ -1934,11 +1933,11 @@ class SessionManager(QObject):
         text = (text or "").strip()
         why = self.steer_block(sid)
         if not why and not text:
-            why = "插话不能是空的"
+            why = tr("sessions.the_interjection_cannot_be_empty")
         if not why and text.startswith("/"):
-            why = "插话不能是斜杠命令（终端会把它当命令执行）"
+            why = tr("sessions.interjection_cannot_slash_command_terminal")
         if why:
-            self.notice.emit(f"没有插话：{why}")
+            self.notice.emit(tr("canvas.not_interjected").format(why=why))
             if fail:
                 fail(why, "refused")
             return False
@@ -1962,8 +1961,8 @@ class SessionManager(QObject):
                         self.set_live(nid, dict(lv, steps=(steps + [["steer", text]])[-8:]))
                 self.node_changed.emit(nid)
                 self.store.changed("node", node)
-            self.notice.emit("插话已送进去" if res.get("how") != "unconfirmed" else
-                             "插话已按回车，暂时没在记录里看到，稍后看一下终端")
+            self.notice.emit(tr("sessions.interjection_delivered") if res.get("how") != "unconfirmed" else
+                             tr("sessions.interjection_submitted_but_seen_transcript"))
             if done:
                 done(res)
 
@@ -1973,7 +1972,7 @@ class SessionManager(QObject):
             if st == "unsupported":
                 self._no_whole_paste.add(sid)        # 这个 psmux 没有 send-paste：之后按钮灰掉、说明原因（重启程序再试）
             diag.log("steer.fail", session=sid, node=nid, state=st)
-            self.notice.emit(f"没有插话：{why}")
+            self.notice.emit(tr("canvas.not_interjected").format(why=why))
             if fail:
                 fail(why, st)
         self._steers[sid] = run_task(tagged(lambda progress, cancel: steer_send(mux, vals, text, progress, cancel,
@@ -1986,7 +1985,7 @@ class SessionManager(QObject):
         for n in list(self.store.nodes.values()):
             if n.origin == "fork" and n.status == PENDING and n.id not in self._forks:
                 # 顺便问 / 分叉是后台的一次性进程，程序退出时已经结束了：标出来，可以再问一次
-                n.status, n.answer = ERROR, "（程序重启时还没有回答，右键可以再问一次）"
+                n.status, n.answer = ERROR, tr("sessions.answer_yet_program_restarted_right")
                 self.node_changed.emit(n.id)
                 continue
             if n.session_id and n.status == PENDING and n.meta.get("resume"):
@@ -2009,7 +2008,7 @@ class SessionManager(QObject):
 
     def _start(self, ses: AgentSession, node: Node, work):
         sid, nid = ses.id, node.id
-        ses.state, ses.state_detail = "busy", "等待回答"
+        ses.state, ses.state_detail = "busy", tr("sessions.waiting_for_the_answer")
         self.changed.emit(sid)
 
         def on_progress(msg):
@@ -2025,7 +2024,7 @@ class SessionManager(QObject):
                 self.store.changed("node", None)
             elif msg == "flattened":
                 n.meta["flattened"] = True
-                self.notice.emit("多行问题已合并成一行发送，换行处标成 ⏎")
+                self.notice.emit(tr("sessions.multi_line_question_was_sent"))
             elif msg.startswith("rec:"):
                 _, r0, ti = msg.split(":")           # 这一问在 Agent 记录里的位置：程序重启后接着等时要用
                 n.meta["r0"] = int(r0)
@@ -2034,8 +2033,8 @@ class SessionManager(QObject):
                 self.store.changed("node", n)
             elif msg == "scrolling":
                 n.meta["waiting"] = "scrolling"
-                s.state_detail = "终端在滚动查看，退出滚动后自动发送"
-                self.notice.emit("终端在滚动查看，退出滚动后自动发送")
+                s.state_detail = tr("sessions.terminal_scrolled_back_send_automatically")
+                self.notice.emit(tr("sessions.terminal_scrolled_back_send_automatically"))
                 self.changed.emit(sid)
             elif msg == "scrolled":
                 n.meta.pop("waiting", None)
@@ -2049,7 +2048,7 @@ class SessionManager(QObject):
                 return                                  # 只重画这个节点
             elif msg in ("busy", "approval"):
                 s.state = msg
-                s.state_detail = STATE_TEXT[msg]
+                s.state_detail = tr(STATE_TEXT[msg])
                 n.meta["waiting"] = msg
                 self.changed.emit(sid)
             self.node_changed.emit(nid)
@@ -2076,7 +2075,7 @@ class SessionManager(QObject):
                     n.meta.pop("unplaced", None)
                 else:
                     n.meta["unplaced"] = True            # 按屏幕读的：记录读得到后放到它在记录里的位置
-                n.answer = res["answer"] or "（没有认出回答，请到终端里查看）"
+                n.answer = res["answer"] or tr("sessions.answer_recognized_check_terminal")
                 self.node_changed.emit(nid)
             if s is not None:
                 s.last_key, s.last_index = res["key"], res["index"]
@@ -2087,16 +2086,16 @@ class SessionManager(QObject):
                     gap = [k for k in range(s.tindex + 1, min(ti, len(rec)))
                            if rec[k][3] and not (rec[k][0] and rec[k][0] in s.skip_keys)]
                     if gap and n.parent:
-                        new = self.store.insert_after(sid, n.parent, [(rec[k][1], rec[k][2] or "（没有文字回答）")
+                        new = self.store.insert_after(sid, n.parent, [(rec[k][1], rec[k][2] or tr("sessions.no_text_answer"))
                                                                       for k in gap], {"tid": s.transcript_id})
                         for k, m in zip(gap, new):
                             m.meta["tindex"] = k
                             self.node_changed.emit(m.id)
                         if new:
-                            self.notice.emit(f"已同步终端里的 {len(new)} 轮对话")
+                            self.notice.emit(tr("sessions.synced_turns_from_the_terminal").format(n=len(new)))
                 if ti is not None:
                     s.tindex = max(s.tindex, ti)
-                s.state, s.state_detail, s.checked = "idle", "空闲", time.time()
+                s.state, s.state_detail, s.checked = "idle", tr("agentscreen.idle"), time.time()
                 self._reconcile(s, res["turns"], "idle", res.get("rec"))     # 期间在终端里多进行的轮次也接上
                 self.changed.emit(sid)
                 if self.store.queue_of(sid):
@@ -2135,7 +2134,7 @@ class SessionManager(QObject):
                     n.answer = ""
                 else:
                     n.status = ERROR
-                    n.answer = f"**没有收到回答**：{msg}"
+                    n.answer = tr("sessions.no_answer_received").format(msg=msg)
                     n.meta["stopped"] = True     # 已经送达：之后 Agent 在记录里写完这一轮时，回答收回到这个节点
                 self.node_changed.emit(nid)
                 self.notice.emit(msg)
@@ -2182,7 +2181,7 @@ class SessionManager(QObject):
                 # 已送达的这一轮仍属于这个节点：停止等待只是不再自动收回答，点"同步"会把它收回来
                 n.status = ERROR
                 n.meta["stopped"] = True
-                n.answer = "（已停止等待，Agent 结束后点「同步」收回回答）"
+                n.answer = tr("sessions.stopped_waiting_click_sync_after")
             else:
                 n.status = DRAFT
                 if n.meta.pop("from_queue", None):
@@ -2190,7 +2189,7 @@ class SessionManager(QObject):
         self.live.pop(nid, None)
         self.node_changed.emit(nid)
         if s is not None:
-            self.pause_queue(sid, "停止等待了上一轮")     # 用户主动停下来：后面排着的先别自动发
+            self.pause_queue(sid, tr("sessions.stopped_waiting_previous_turn"))     # 用户主动停下来：后面排着的先别自动发
             s.state = "checking"
             self.changed.emit(sid)
             QTimer.singleShot(200, lambda: self.check(sid))
@@ -2208,7 +2207,7 @@ class SessionManager(QObject):
         工作线程里调用。现在这个进程已经属于画布上另一条链时拒绝（两条链往同一个 Agent 里输入就是分叉）。"""
         ses = self.store.sessions.get(sid)
         if ses is None:
-            raise SessionError("会话已经不在画布上", "missing")
+            raise SessionError(tr("sessions.session_longer_canvas"), "missing")
         mux = self.mux_for(ses)
         p, kind = resolve(mux, dict(self.vals(ses), skip_identity=True))
         ident = agent_identity(p)
@@ -2216,7 +2215,7 @@ class SessionManager(QObject):
         bind_identity(probe, p, ident)
         other = next((s for s in self.store.sessions.values() if s.id != sid and same_agent(s, probe)), None)
         if other is not None:
-            raise SessionError("这个 Agent 已接在另一条链上。", "ambiguous")
+            raise SessionError(tr("sessions.agent_already_attached_another_chain"), "ambiguous")
         s = screen_of(mux, p, kind)
         return {"pane_pid": p.pid, "agent_pid": ident["pid"], "agent_started": ident["started"],
                 "turns": len(s.turns), "last_key": s.turns[-1].key if s.turns else "", "state": s.state,
@@ -2234,7 +2233,7 @@ class SessionManager(QObject):
             ses.state, ses.state_detail, ses.checked = r["state"], r["detail"], time.time()
             self.store.changed("node", None)
             self.changed.emit(sid)
-            self.notice.emit("已继续用这条链")
+            self.notice.emit(tr("sessions.continuing_with_this_chain"))
             if done:
                 done(ses)
 
@@ -2286,7 +2285,7 @@ class SessionManager(QObject):
             if m is None:
                 return
             m.status = ERROR if res.get("error") else DONE
-            m.answer = res.get("answer") or "（没有文字回答）"
+            m.answer = res.get("answer") or tr("sessions.no_text_answer")
             m.meta["source"] = "fork"
             m.meta["via"] = res.get("via", "")
             diag.log("btw.done", node=nid, via=res.get("via", ""), error=bool(res.get("error")),
@@ -2301,7 +2300,7 @@ class SessionManager(QObject):
             diag.log("btw.fail", node=nid, msg=msg[-500:], secs=round(time.time() - t0, 1))
             if m is None:
                 return
-            m.status, m.answer = ERROR, f"**分叉失败**：{split_msg(msg)[1]}"
+            m.status, m.answer = ERROR, tr("sessions.fork_failed").format(msg=split_msg(msg)[1])
             self.node_changed.emit(nid)
             self.notice.emit(split_msg(msg)[1])
             self.store.changed("node", m)
@@ -2324,7 +2323,7 @@ class SessionManager(QObject):
             return {"ok": False, "argv": [], "tried": [], "command": ""}
         mux = self.mux_for(ses)
         if not mux.has_session(ses.session):
-            raise SessionError(f"会话「{ses.session}」已经不存在", "missing")
+            raise SessionError(tr("sessions.session_no_longer_exists").format(name=ses.session), "missing")
         return open_terminal(mux, ses.session, verify)
 
     def open_terminal_async(self, sid: str, done, fail):

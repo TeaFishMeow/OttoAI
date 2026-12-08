@@ -13,6 +13,7 @@ from __future__ import annotations
 import re
 import unicodedata
 from dataclasses import dataclass, field
+from .i18n import tr
 
 # ------------------------------------------------------------------------------ 画法特征
 SIGNATURES = {
@@ -230,7 +231,7 @@ class Turn:
         if f:
             return f, False
         e = self.error()
-        return (f"**Agent 报错**：{e}", True) if e else ("", False)
+        return (tr("agentscreen.agent_error").format(err=e), True) if e else ("", False)
 
 
 @dataclass
@@ -350,22 +351,22 @@ def parse(raw: str, provider: str = "", cursor=None) -> Screen:
     lo = max(0, len(lines) - 16)
     menu = any(MENU_SEL.match(lines[k].text) for k in range(max(lo, ci if ci >= 0 else lo), len(lines)))
     if APPROVAL.search(tail) and (ci < 0 or APPROVAL.search(above_tail + "\n" + below)):
-        state, detail = "approval", "等你在终端里确认"
+        state, detail = "approval", tr("agentscreen.waiting_you_confirm_terminal")
     elif menu:
         # 例如 Codex 启动时的"Update available"、信任目录、模型选择：不是输入框，画布不替用户选
-        state, detail = "approval", "停在选择菜单上"
+        state, detail = "approval", tr("agentscreen.stopped_on_a_selection_menu")
         draft = ""
     elif BUSY.search(tail) or (ci >= 0 and (BUSY.search(above_tail) or any(
             SPINNER.match(ln.text) for ln in lines[max(0, ci - 6):ci] if not _is_echo(ln.text, sig)))):
         # 输入框里粘贴了长文字（插话）时输入框变高，"esc to interrupt" 那一行可能被挤出最后 14 行：
         # 也看输入框正上方几行（Windows 回执：Claude 工具还在跑、已经粘贴了字，旧版判成空闲）
-        state, detail = "busy", "正在运行"
+        state, detail = "busy", tr("agentscreen.running")
     elif ci < 0:
-        state, detail = "unknown", "没有认出输入框"
+        state, detail = "unknown", tr("agentscreen.input_box_not_recognized")
     elif draft:
-        state, detail = "draft", "终端里有未发送的输入"
+        state, detail = "draft", tr("agentscreen.unsent_input_in_the_terminal")
     else:
-        state, detail = "idle", "空闲"
+        state, detail = "idle", tr("agentscreen.idle")
     body = lines[:ci] if ci >= 0 else lines
     starts = [k for k, ln in enumerate(body) if sig["banner"].search(ln.text) and not _is_echo(ln.text, sig)
               and not sig["bullet"].match(ln.text)]

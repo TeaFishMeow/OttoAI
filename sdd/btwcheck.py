@@ -23,6 +23,8 @@ import time
 from PySide6.QtCore import QPoint, QPointF, QTimer
 from PySide6.QtWidgets import QApplication
 
+from .i18n import tr
+
 QUESTION = "这是一次连通性检查。请只回复两个大写字母 OK，不要别的内容。"
 
 
@@ -95,7 +97,7 @@ def run(arg: str = "", ask: bool = True, out_path: str = "") -> int:
         lines.append(s)
 
     def check(name, ok, detail):
-        log(f"[{'PASS' if ok else 'FAIL'}] {name}：{detail}")
+        log(tr("btwcheck.text_2").format(result='PASS' if ok else 'FAIL', name=name, detail=detail))
         if not ok:
             bad.append(name)
 
@@ -103,35 +105,37 @@ def run(arg: str = "", ask: bool = True, out_path: str = "") -> int:
     # 1 环境
     exes = {k: agent_exe(k) or "" for k in ("claude", "codex")}
     for k, p in exes.items():
-        log(f"  {k}：{p or '没有找到'}")
-    check("环境", bool(exes["claude"] or exes["codex"]), "至少找到一种 Agent 命令")
+        log(tr("btwcheck.text").format(kind=k, path=p or tr("btwcheck.not_found")))
+    check(tr("btwcheck.environment"), bool(exes["claude"] or exes["codex"]), tr("btwcheck.least_one_agent_command_found"))
 
     # 2 记录 + 画布存档里的会话（只读）
     t = time.monotonic()
     recs = transcripts.recent_records(transcripts.PICK_LIMIT)          # 和顺便问的列表一样多
     secs = time.monotonic() - t
     ids = {r.session_id: r for r in recs}
-    log(f"  本机记录：{len(recs)} 段，用时 {secs:.2f}s")
+    log(tr("btwcheck.local_records_took_s").format(n=len(recs), secs=secs))
     for r in recs[:8]:
-        log(f"    {r.provider}:{r.session_id[:8]} · {r.turns if r.turns >= 0 else '长'} 轮 · "
-            f"{int((time.time() - r.mtime) // 60)} 分钟前修改")
+        log(tr("btwcheck.turns_modified_min_ago").format(
+            provider=r.provider, sid=r.session_id[:8], turns=r.turns if r.turns >= 0 else tr("btwcheck.long"),
+            mins=int((time.time() - r.mtime) // 60)))
     bound = []
     try:
         st = Store(real_home)
         for s in st.sessions.values():
             bound.append(s)
-            log(f"  画布会话 {s.provider}:{(s.transcript_id or '-')[:8]} · 在本机记录列表里={s.transcript_id in ids}"
-                f" · 链上 {len(st.session_chain(s.id)) - 1} 轮")
+            log(tr("btwcheck.canvas_session_local_record_list").format(
+                provider=s.provider, tid=(s.transcript_id or '-')[:8], listed=s.transcript_id in ids,
+                turns=len(st.session_chain(s.id)) - 1))
     except Exception as e:
-        log(f"  读画布存档失败：{e}")
-    check("记录", bool(recs), f"{len(recs)} 段")
+        log(tr("btwcheck.failed_to_read_canvas_store").format(error=e))
+    check(tr("btwcheck.records"), bool(recs), tr("btwcheck.conversations").format(n=len(recs)))
     # 列表没收的记录：完整解析一遍看有没有已结束的一轮（有 = 列表漏了它）。只记 id 前缀、大小、最长一行
     missed = []
     for kind, p in transcripts.record_files()[:90]:
         if transcripts.summarize(kind, p) is not None:
             continue
-        tr = transcripts.load(kind, p)
-        if tr is None or not any(t.complete for t in tr.turns):
+        rec = transcripts.load(kind, p)
+        if rec is None or not any(t.complete for t in rec.turns):
             continue
         longest = 0
         try:
@@ -141,10 +145,13 @@ def run(arg: str = "", ask: bool = True, out_path: str = "") -> int:
             size = os.path.getsize(p)
         except OSError:
             size = -1
-        missed.append(f"{kind}:{tr.session_id[:8]} · {size / 1048576:.1f} MB · 最长一行 {longest / 1048576:.1f} MB")
+        missed.append(tr("btwcheck.mb_longest_line_mb").format(
+            kind=kind, sid=rec.session_id[:8], size=size / 1048576, longest=longest / 1048576))
     for m in missed:
-        log("    列表漏掉：" + m)
-    check("列表完整", not missed, "最近的记录里，有已结束一轮的都在列表里" if not missed else f"漏掉 {len(missed)} 段")
+        log(tr("btwcheck.missing_from_list").format(row=m))
+    check(tr("btwcheck.list_complete"), not missed,
+          tr("btwcheck.recent_records_every_one_finished") if not missed
+          else tr("btwcheck.missing").format(n=len(missed)))
 
     # 目标：参数给的 id 前缀 → 画布上绑定 Claude 的会话 → 最近的 Claude 记录
     # 指定了 id 却找不到：明确失败，不悄悄改问另一段对话
@@ -152,9 +159,11 @@ def run(arg: str = "", ask: bool = True, out_path: str = "") -> int:
     if arg:
         hits = [r for r in recs if r.session_id.startswith(arg)]
         if len(hits) != 1:
-            check("目标", False, f"记录 id「{arg[:12]}」" + ("在本机记录列表里找不到" if not hits
-                                                          else f"匹配到 {len(hits)} 段，请写长一点"))
-            log("没有改问别的对话，后面的检查跳过")
+            check(tr("btwcheck.target_2"), False,
+                  tr("btwcheck.record_id").format(arg=arg[:12])
+                  + (tr("btwcheck.found_local_record_list") if not hits
+                     else tr("btwcheck.matched_records_please_give_more").format(n=len(hits))))
+            log(tr("btwcheck.did_switch_another_conversation_remaining"))
             return _finish(lines, bad, out_path)
         target = hits[0]
     if target is None:
@@ -162,9 +171,9 @@ def run(arg: str = "", ask: bool = True, out_path: str = "") -> int:
     if target is None:
         target = next((r for r in recs if r.provider == "claude"), None) or (recs[0] if recs else None)
     if target is None:
-        log("没有可以问的记录，后面的检查跳过")
+        log(tr("btwcheck.record_ask_remaining_checks_skipped"))
         return _finish(lines, bad, out_path)
-    log(f"  目标：{target.provider}:{target.session_id[:8]}")
+    log(tr("btwcheck.target").format(provider=target.provider, sid=target.session_id[:8]))
 
     # 3～5 在一次性的临时画布上
     from . import agents
@@ -183,20 +192,27 @@ def run(arg: str = "", ask: bool = True, out_path: str = "") -> int:
             app.sessions.fork_once = lambda sid, nid: None       # 只测到建出叶子为止
         seen = drive_dialog(QUESTION, target.session_id)
         n = c.fork_record(QPointF(200, 200))
-        log(f"  对话框：{seen.get('state')}")
-        log(f"  列表：{seen.get('status', '-')}，{seen.get('rows', '-')} 段，读完用时 {seen.get('load_secs', '-')}s")
-        check("对话框", bool(seen.get("state")) and not seen.get("no_dialog"),
-              "弹出了" if seen.get("state") else "10 秒内没有看到对话框")
-        check("选中记录", bool(seen.get("found")), "目标那段在列表里" if seen.get("found") else "列表里找不到目标那段")
-        check("确认", bool(seen.get("ok_enabled")) and bool(seen.get("closed_by_ok")),
-              f"「问」可点={seen.get('ok_enabled')}，点后关闭={seen.get('closed_by_ok')}")
-        check("建出叶子", n is not None, f"节点 {n.id if n is not None else '无'}")
+        log(tr("btwcheck.dialog").format(state=seen.get('state')))
+        log(tr("btwcheck.list_records_loaded_in_s").format(
+            status=seen.get('status', '-'), rows=seen.get('rows', '-'), secs=seen.get('load_secs', '-')))
+        check(tr("btwcheck.dialog_2"), bool(seen.get("state")) and not seen.get("no_dialog"),
+              tr("btwcheck.shown") if seen.get("state") else tr("btwcheck.no_dialog_within_10_seconds"))
+        check(tr("btwcheck.record_selected"), bool(seen.get("found")),
+              tr("btwcheck.target_record_list_2") if seen.get("found") else tr("btwcheck.target_record_list"))
+        check(tr("btwcheck.confirm"), bool(seen.get("ok_enabled")) and bool(seen.get("closed_by_ok")),
+              tr("btwcheck.ask_enabled_closed_after_click").format(
+                  ok=seen.get('ok_enabled'), closed=seen.get('closed_by_ok')))
+        check(tr("btwcheck.leaf_created"), n is not None,
+              tr("btwcheck.node").format(id=n.id if n is not None else tr("btwcheck.none")))
         if n is not None and ask:
             t = time.monotonic()
             _wait(lambda: n.status in (DONE, ERROR), 330)
             ok = n.status == DONE and "OK" in (n.answer or "").upper()
-            check("回答", ok, f"状态 {n.status} · 方式 {n.meta.get('via', '-')} · {time.monotonic() - t:.1f}s · "
-                            f"回答 {len(n.answer or '')} 字" + (" · 含 OK" if "OK" in (n.answer or "").upper() else ""))
+            check(tr("btwcheck.answer"), ok,
+                  tr("btwcheck.status_via_s_answer_chars").format(
+                      status=n.status, via=n.meta.get('via', '-'), secs=time.monotonic() - t,
+                      chars=len(n.answer or ''))
+                  + (tr("btwcheck.contains_ok") if "OK" in (n.answer or "").upper() else ""))
 
         # 5 会话入口：复刻画布存档里绑定 Claude 的会话（只复制数据，不连终端）
         # 指定了 id 时只复刻绑定在那段上的会话，不去问别的对话
@@ -212,24 +228,28 @@ def run(arg: str = "", ask: bool = True, out_path: str = "") -> int:
             c.sync()
             seen2 = drive_dialog(QUESTION)
             m = c.fork_session(ses.id)
-            log(f"  会话入口对话框：{seen2.get('state')}")
-            check("会话入口", m is not None and m.parent == t1.id, f"节点 {m.id if m is not None else '无'}")
+            log(tr("btwcheck.session_entry_dialog").format(state=seen2.get('state')))
+            check(tr("btwcheck.session_entry"), m is not None and m.parent == t1.id,
+                  tr("btwcheck.node").format(id=m.id if m is not None else tr("btwcheck.none")))
             if m is not None and ask:
                 t = time.monotonic()
                 _wait(lambda: m.status in (DONE, ERROR), 330)
                 ok = m.status == DONE and "OK" in (m.answer or "").upper()
-                check("会话入口回答", ok, f"状态 {m.status} · 方式 {m.meta.get('via', '-')} · "
-                                       f"{time.monotonic() - t:.1f}s · 回答 {len(m.answer or '')} 字")
+                check(tr("btwcheck.session_entry_answer"), ok,
+                      tr("btwcheck.status_via_s_answer_chars").format(
+                          status=m.status, via=m.meta.get('via', '-'), secs=time.monotonic() - t,
+                          chars=len(m.answer or '')))
         else:
-            log("  画布存档里没有绑定" + ("这段记录的" if arg else " Claude 的") + "会话：跳过会话入口")
+            log(tr("btwcheck.canvas_session_bound_record_skipping") if arg
+                 else tr("btwcheck.canvas_session_bound_claude_skipping"))
     except Exception as e:
         diag.exception("btwcheck", e)
-        check("异常", False, f"{type(e).__name__}: {e}")
+        check(tr("btwcheck.exception"), False, f"{type(e).__name__}: {e}")
     finally:
         try:
             p = diag.path()
             if os.path.exists(p):
-                log("\n诊断日志（临时画布）：")
+                log(tr("btwcheck.diagnostic_log_temporary_canvas"))
                 with open(p, encoding="utf-8") as f:
                     for ln in f.read().splitlines()[-60:]:
                         log("  " + ln[:900])
