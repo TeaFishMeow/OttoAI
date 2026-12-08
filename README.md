@@ -1,4 +1,6 @@
 ﻿<h1 align="center"><img src="assets/icon.png" width="48" height="48" align="middle" alt="" /> 说的道理 · OttoAI</h1>
+<p align="center"><a href="README.en.md">English</a> · 中文</p>
+
 
 <p align="center">你的桌面 AI 轮椅，帮你说一切的道理。♿️</p>
 
