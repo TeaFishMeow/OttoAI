@@ -77,6 +77,7 @@ class Settings:
     agent_wait_max: int = 0                 # 等 Agent 一轮回答最多多少秒；0 = 一直等（可随时停止等待）
     # 0.8.0
     update_check: bool = True               # 启动后和每 12 小时检查一次稳定新版（只提示，点了才升级）
+    language: str = "auto"                  # 界面语言：auto（跟随系统，未知时为中文）| zh | en
 
     @property
     def effective_provider(self) -> str:

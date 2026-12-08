@@ -323,7 +323,8 @@ def icon(name: str, color: QColor = None, on_color: QColor = None, tone: QColor 
 
 
 def tooltip(label: str, tip: str = "", shortcut: str = "") -> str:
-    head = label + (f"（{shortcut}）" if shortcut else "")
+    from .i18n import tr
+    head = label + (tr("（{shortcut}）").format(shortcut=shortcut) if shortcut else "")
     return head + ("\n" + tip if tip else "")
 
 
@@ -336,7 +337,8 @@ class IconButton(QToolButton):
                  parent=None, checkable=False, text: str = "", primary=False, size: int = theme.BTN,
                  icon_px: int = theme.ICON):
         super().__init__(parent)
-        label = label or NAMES.get(icon_name, icon_name)
+        from .i18n import tr
+        label = label or tr(NAMES.get(icon_name, icon_name))
         self.setObjectName(obj_name)
         self.setAccessibleName(label)
         self.setAccessibleDescription(tip or label)

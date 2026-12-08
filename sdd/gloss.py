@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (QButtonGroup, QHBoxLayout, QLabel, QPushButton, Q
                                QWidget)
 
 from . import layout, ocr, theme
+from .i18n import tr
 from .icons import IconButton, draw_icon
 from .qtutil import ACCENT, PANEL_CSS, UNDERLINE, image_png, Task, run_task, screen_at_cursor
 from .store import Term, new_id
@@ -77,7 +78,7 @@ class TermPopup(QWidget):
     def __init__(self, parent):
         super().__init__(parent)
         self.setObjectName("panel")
-        self.setAccessibleName("词语解释")
+        self.setAccessibleName(tr("词语解释"))
         self.setAttribute(Qt.WA_StyledBackground)
         # 解释正文不再套一层输入框样式的"框中框"：正文直接铺在卡片上，只在标题下用一道细线分隔
         theme.styled(self, "panel", lambda: (
@@ -97,7 +98,7 @@ class TermPopup(QWidget):
         self.title.setWordWrap(True)
         head.addWidget(self.title, 0, Qt.AlignVCenter)
         head.addStretch(1)
-        self.b_x = IconButton("sdd-term-close", "close", "关闭解释", "", "Esc", size=26, icon_px=14)
+        self.b_x = IconButton("sdd-term-close", "close", tr("关闭解释"), "", "Esc", size=26, icon_px=14)
         self.b_x.clicked.connect(self.closed.emit)
         head.addWidget(self.b_x, 0, Qt.AlignTop)
         lay.addLayout(head)
@@ -119,11 +120,11 @@ class TermPopup(QWidget):
         lay.addWidget(self.detail)
         row = QHBoxLayout()
         row.setContentsMargins(0, 2, 4, 0)
-        self.b_pin = IconButton("sdd-term-pin", "pin", "钉到画布", "放到画布上成为问答节点；不钉只留在划线历史",
-                                "P", text="钉到画布", size=30, icon_px=16, checkable=True)
+        self.b_pin = IconButton("sdd-term-pin", "pin", tr("钉到画布"), tr("放到画布上成为问答节点；不钉只留在划线历史"),
+                                "P", text=tr("钉到画布"), size=30, icon_px=16, checkable=True)
         self.b_pin.clicked.connect(lambda: self.pin.emit(self.term))
-        self.b_ask = IconButton("sdd-term-ask", "ask", "追问", "钉到画布，并在它下面接着问", "Enter",
-                                text="追问", primary=True, size=30, icon_px=16)
+        self.b_ask = IconButton("sdd-term-ask", "ask", tr("追问"), tr("钉到画布，并在它下面接着问"), "Enter",
+                                text=tr("追问"), primary=True, size=30, icon_px=16)
         self.b_ask.clicked.connect(lambda: self.follow_up.emit(self.term))
         row.addWidget(self.b_pin)
         row.addStretch(1)
@@ -134,8 +135,8 @@ class TermPopup(QWidget):
     def set_pinned(self, pinned: bool):
         """已钉：按钮保持按下态并改成"已钉 · 去画布"，再点就跳到那个节点，不会重复钉。"""
         self.b_pin.setChecked(pinned)
-        self.b_pin.setText("已钉 · 去画布" if pinned else "钉到画布")
-        self.b_pin.setAccessibleName("已钉到画布，点击前往" if pinned else "钉到画布")
+        self.b_pin.setText(tr("已钉 · 去画布") if pinned else tr("钉到画布"))
+        self.b_pin.setAccessibleName(tr("已钉到画布，点击前往") if pinned else tr("钉到画布"))
         self.b_pin.setFixedWidth(self.b_pin.sizeHint().width() + 8)   # 文字变长时按钮跟着变宽，不被截成"已…布"
         self.layout().activate()
 
@@ -147,7 +148,7 @@ class TermPopup(QWidget):
         self.brief.setText(term.brief or "")
         self.brief.setVisible(bool(term.brief))
         self.set_pinned(pinned)
-        self.set_detail(term.detail or "生成解释中…")
+        self.set_detail(term.detail or tr("生成解释中…"))
         self.adjustSize()
         self._place(pos, anchor, avoid)
         self.show()
@@ -199,7 +200,7 @@ class Toolbar(QWidget):
     def __init__(self, parent, threshold):
         super().__init__(parent)
         self.setObjectName("panel")
-        self.setAccessibleName("划线工具条")
+        self.setAccessibleName(tr("划线工具条"))
         self.setAttribute(Qt.WA_StyledBackground)
         theme.styled(self, "panel", lambda: (
             f"QLabel#sdd-gloss-count {{ color: {theme.INK_HEX}; font-size: 12px; }}"
@@ -207,10 +208,10 @@ class Toolbar(QWidget):
         h = QHBoxLayout(self)
         h.setContentsMargins(6, 4, 6, 4)
         h.setSpacing(4)
-        self.b_freeze = IconButton("sdd-gloss-freeze", "freeze", "冻结画面", "屏幕定格在框选那一刻",
-                                   text="冻结", checkable=True, size=30, icon_px=16)
-        self.b_live = IconButton("sdd-gloss-follow", "follow", "跟随屏幕",
-                                 "只有划线能点，其余点击穿透；滚动后自动重新划线", text="跟随", checkable=True,
+        self.b_freeze = IconButton("sdd-gloss-freeze", "freeze", tr("冻结画面"), tr("屏幕定格在框选那一刻"),
+                                   text=tr("冻结"), checkable=True, size=30, icon_px=16)
+        self.b_live = IconButton("sdd-gloss-follow", "follow", tr("跟随屏幕"),
+                                 tr("只有划线能点，其余点击穿透；滚动后自动重新划线"), text=tr("跟随"), checkable=True,
                                  size=30, icon_px=16)
         self.mode_group = QButtonGroup(self)
         self.mode_group.setExclusive(True)
@@ -222,22 +223,22 @@ class Toolbar(QWidget):
         self.sep_mode = _vsep()
         h.addWidget(self.sep_mode)
         h.addSpacing(4)
-        tip = "困惑阈值\n往左 = 划更多（还有不懂的没被划出来）\n往右 = 划更少（划的我早就懂了）\n快捷键 [ ]"
-        more = QLabel("划多")
+        tip = tr("困惑阈值\n往左 = 划更多（还有不懂的没被划出来）\n往右 = 划更少（划的我早就懂了）\n快捷键 [ ]")
+        more = QLabel(tr("划多"))
         more.setProperty("role", "muted")
         more.setToolTip(tip)
         h.addWidget(more)
         self.slider = QSlider(Qt.Horizontal)
         self.slider.setObjectName("sdd-gloss-threshold")
-        self.slider.setAccessibleName("困惑阈值")
-        self.slider.setAccessibleDescription("往左划更多，往右划更少")
+        self.slider.setAccessibleName(tr("困惑阈值"))
+        self.slider.setAccessibleDescription(tr("往左划更多，往右划更少"))
         self.slider.setRange(0, 100)
         self.slider.setValue(int(threshold * 100))
         self.slider.setFixedWidth(112)
         self.slider.setFocusPolicy(Qt.StrongFocus)
         self.slider.setToolTip(tip)
         h.addWidget(self.slider)
-        less = QLabel("划少")
+        less = QLabel(tr("划少"))
         less.setProperty("role", "muted")
         less.setToolTip(tip)
         h.addWidget(less)
@@ -247,12 +248,12 @@ class Toolbar(QWidget):
         self.count.setAlignment(Qt.AlignCenter)
         h.addWidget(self.count)
         h.addWidget(_vsep())
-        self.b_history = IconButton("sdd-gloss-history", "history", "划线历史", "", "H", size=30)
+        self.b_history = IconButton("sdd-gloss-history", "history", tr("划线历史"), "", "H", size=30)
         h.addWidget(self.b_history)
-        self.b_canvas = IconButton("sdd-gloss-tocanvas", "toCanvas", "整图上画布",
-                                   "整张图跟着鼠标放到画布上提问", "C", text="上画布", size=30, icon_px=16)
+        self.b_canvas = IconButton("sdd-gloss-tocanvas", "toCanvas", tr("整图上画布"),
+                                   tr("整张图跟着鼠标放到画布上提问"), "C", text=tr("上画布"), size=30, icon_px=16)
         h.addWidget(self.b_canvas)
-        self.b_close = IconButton("sdd-gloss-close", "close", "关闭划线", "", "Esc", size=30)
+        self.b_close = IconButton("sdd-gloss-close", "close", tr("关闭划线"), "", "Esc", size=30)
         h.addWidget(self.b_close)
 
     def set_viewer(self, on: bool):
@@ -309,7 +310,7 @@ class GlossOverlay(QWidget):
         self._stable = 0
 
         self.setObjectName("sdd-gloss-overlay")
-        self.setAccessibleName("划线蒙版")
+        self.setAccessibleName(tr("划线蒙版"))
         self.toolbar = Toolbar(self, self.settings.threshold)
         self.toolbar.slider.valueChanged.connect(self._on_threshold)
         self.toolbar.b_live.toggled.connect(self.set_live)
@@ -402,12 +403,12 @@ class GlossOverlay(QWidget):
         if capture_id:
             self.capture_id = capture_id
             self.img = QPixmap(self.store.capture_path(capture_id))
-        cancel_analysis(self.store, self._task, self.gloss, "被新的分析取代")
+        cancel_analysis(self.store, self._task, self.gloss, tr("被新的分析取代"))
         self._seq += 1
         seq = self._seq
         self.gloss = self.store.add_gloss(self.capture_id)
         self.toolbar.count.setText("…")
-        self._set_status("分析中…")
+        self._set_status(tr("分析中…"))
         self.update()
         self._update_mask()
 
@@ -424,7 +425,7 @@ class GlossOverlay(QWidget):
             if seq != self._seq:
                 return
             self.toolbar.count.setText("")
-            self._set_status("划线失败：" + msg[:80])
+            self._set_status(tr("划线失败：") + msg[:80])
             self._update_mask()
 
         self._task = analyze(self.store, self.app.client(), self.settings, self.capture_id, self.gloss, done, fail)
@@ -435,7 +436,7 @@ class GlossOverlay(QWidget):
         n = len(self.visible())
         total = len(self.gloss.terms)
         self.toolbar.count.setText(f"{n} / {total}")
-        self.toolbar.count.setToolTip(f"划出 {n} 个，共找到 {total} 个")
+        self.toolbar.count.setToolTip(tr("划出 {n} 个，共找到 {total} 个").format(n=n, total=total))
 
     def _on_threshold(self, v):
         self.settings.threshold = v / 100
@@ -498,7 +499,7 @@ class GlossOverlay(QWidget):
         self._last_sig = sig_b
         if diff > 2.0:
             # 画面在变（滚动中）：作废并取消在途分析——它们分析的是旧画面，晚到的结果不能再画上来
-            cancel_analysis(self.store, self._task, self.gloss, "画面已变化，已取消")
+            cancel_analysis(self.store, self._task, self.gloss, tr("画面已变化，已取消"))
             self._seq += 1
             if not self.stale:
                 self.stale = True
@@ -638,7 +639,7 @@ class GlossOverlay(QWidget):
 
         def fail(msg):
             if self.popup.term is t:
-                self.popup.set_detail("**生成失败**：" + msg)
+                self.popup.set_detail(tr("**生成失败**：") + msg)
 
         self._explains = [x for x in self._explains if x in Task._alive]
         self._explains.append(run_task(work, done, fail, delta, with_cancel=True))
@@ -680,7 +681,7 @@ class GlossOverlay(QWidget):
 
     def closeEvent(self, e):
         self._watch.stop()
-        cancel_analysis(self.store, self._task, self.gloss, "蒙版已关闭，已取消")
+        cancel_analysis(self.store, self._task, self.gloss, tr("蒙版已关闭，已取消"))
         for x in self._explains:
             x.cancel()
         self._explains = []
@@ -697,7 +698,7 @@ class GlossOverlay(QWidget):
         self.app.canvas.sync()
         if self.popup.isVisible() and self.popup.term is term:
             self.popup.set_pinned(True)
-        self._set_status(f"已钉到画布：{term.text}", 1800)
+        self._set_status(tr("已钉到画布：{term}").format(term=term.text), 1800)
         self._update_mask()
         self.update()
         return n
