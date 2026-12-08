@@ -1,18 +1,20 @@
 """Runtime UI localization.
 
-Every user-facing string lives in a JSON catalog under sdd/locales/, keyed by
-the Chinese source text used in the code. Chinese (zh.json) and English
-(en.json) are both plain data; code only holds the keys.
+Every user-facing string lives in a JSON catalog under sdd/locales/, keyed by a
+stable ASCII identifier (``"<namespace>.<slug>"``, e.g. ``canvas.branch``). The
+namespace is the module or feature and the slug is a short lowercase ASCII
+snake_case description of the meaning. Chinese (zh.json) and English (en.json)
+are both plain data; code only holds the keys.
 
 Catalogs are loaded once at startup (set_language) and can be reloaded in
 tests (load_catalog). tr() never raises: a missing catalog or key falls back
-to the key (the Chinese source text).
+to the key itself.
 
 Usage::
 
     from .i18n import tr
-    label.setText(tr("保存"))
-    self.notify(tr("录屏失败"), msg)
+    label.setText(tr("app.save"))
+    self.notify(tr("recorder.record_failed"), msg)
 """
 from __future__ import annotations
 
@@ -25,7 +27,9 @@ SOURCE = "zh"
 LOCALES_DIR = Path(__file__).resolve().parent / "locales"
 
 _lang = SOURCE
-_catalog: dict[str, str] = {}
+# Loaded lazily for SOURCE: tr() keeps returning the Chinese text before set_language runs
+# (tests, CLI helpers), and an explicitly emptied catalog still means "no translation".
+_catalog: dict[str, str] | None = None
 
 
 def _catalog_path(lang: str) -> Path:
@@ -79,8 +83,9 @@ def catalog(lang: str = "en") -> dict:
     return load_catalog(lang)
 
 
-def tr(text: str) -> str:
-    """Translate a source key; unknown keys stay as-is."""
-    if not _catalog:
-        return text
-    return _catalog.get(text, text)
+def tr(key: str) -> str:
+    """Translate an ASCII identifier key; unknown keys stay as-is."""
+    global _catalog
+    if _catalog is None:
+        _catalog = load_catalog(_lang)
+    return _catalog.get(key, key)
