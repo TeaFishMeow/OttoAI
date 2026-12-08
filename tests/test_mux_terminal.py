@@ -1,6 +1,7 @@
 """外部终端：只有"会话真的被接上"才算成功；一种方式没接上就换下一种；都不行给出可复制的手动命令。
 Windows 回执：从产品启动 wt，wt 返回 0，但会话的 session_attached 始终为 0、也找不到新窗口。
 这里用假的 _launch / attached_count 模拟各平台，不需要 tmux。"""
+from sdd import i18n
 from sdd import mux as M
 
 
@@ -52,7 +53,8 @@ def test_return_code_is_not_success(monkeypatch):
     m = FakeMux(attach_on=None)
     r = run(monkeypatch, m, r"C:\wt.exe")
     assert r["ok"] is False and len(m.launched) == 2
-    assert all("没有接上" in why for _a, why in r["tried"])
+    zh = i18n.catalog("zh")              # reasons may be catalog keys or already translated text
+    assert all("没有接上" in zh.get(why, why) for _a, why in r["tried"])
     assert r["command"] == r"C:\tools\psmux.exe attach-session -t =work"
 
 

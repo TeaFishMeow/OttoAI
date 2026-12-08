@@ -222,7 +222,7 @@ def test_psmux_steer_uses_send_paste_in_one_call_and_rejects_slash_commands(app)
     """Windows 回测：psmux 3.4.0 接受 `send-paste -t 窗格 <UTF-8 Base64>`，整段一次放进输入框。
     插话在 psmux 上也可用，但只用这一种方式；不支持就报原因，绝不退回逐字输入。"""
     import base64
-    from sdd import sessions
+    from sdd import i18n, sessions
     from sdd.mux import Mux, MuxError, PaneInfo
     assert not sessions.steer_unsupported("psmux") and not sessions.steer_unsupported("tmux")
     m = Mux("psmux", exe="psmux.exe")
@@ -251,7 +251,8 @@ def test_psmux_steer_uses_send_paste_in_one_call_and_rejects_slash_commands(app)
     mgr = app.sessions
     assert mgr.steer_block(ses.id) == ""                              # psmux 上插话按钮可用
     mgr._no_whole_paste.add(ses.id)
-    assert "send-paste" in mgr.steer_block(ses.id)                    # 旧版 psmux 试过不行：灰掉并说明
+    assert mgr.steer_block(ses.id) == i18n.tr(sessions.NO_WHOLE_PASTE)   # 旧版 psmux 试过不行：灰掉并说明
+    assert "send-paste" in i18n.tr(sessions.NO_WHOLE_PASTE)
     mgr._no_whole_paste.discard(ses.id)
     got = []
     assert not mgr.steer(ses.id, "/clear", fail=lambda why, s: got.append(why)) and "斜杠" in got[0]
