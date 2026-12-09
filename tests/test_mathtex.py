@@ -15,6 +15,13 @@ T_{\mathrm{mid}}=\operatorname{median}(18,21,24),\qquad
 \]"""
 
 
+def test_opentype_renderer_draws_matrix_without_fallback(qapp):
+    from sdd.mathlayout import typeset
+    image, baseline, w, h = typeset(r"\begin{pmatrix}a&b\\c&d\end{pmatrix}", 16, QColor("white"), True, 2)
+    assert 0 < baseline < h and w > 20
+    assert image.hasAlphaChannel() and image.devicePixelRatio() == 2.0
+
+
 def test_extract_delimiters_and_skips_code_and_prices():
     md = r"a \(x\) b \[y\] c $$z$$ d $w$ 价格 $5 和 $10，`$k$` 和 ```" + "\n$q$\n```"
     got = [(tex, disp) for _a, _b, tex, disp in mathtex.extract(md)]

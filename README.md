@@ -20,7 +20,7 @@
 
 <p align="center">
   <a href="https://github.com/TeaFishMeow/OttoAI/releases/download/v0.7.2/OttoAI-0.7.2-windows-x64.zip"><b>↓ 下载 Windows x64 便携版 · v0.7.2</b></a>
-  &nbsp;·&nbsp; <a href="https://github.com/TeaFishMeow/OttoAI/releases/tag/v0.8.0-rc.1">Windows 安装预览版 · 未签名</a>
+  &nbsp;·&nbsp; <a href="https://github.com/TeaFishMeow/OttoAI/releases/tag/v0.8.0-rc.2">Windows 安装预览版 · 未签名</a>
   &nbsp;·&nbsp; <a href="#一分钟上手">一分钟上手</a>
   &nbsp;·&nbsp; <a href="#功能速览">功能速览</a>
   &nbsp;·&nbsp; <a href="#从源码运行">从源码运行</a>
@@ -268,7 +268,7 @@ OttoAI 默认从一段录屏挑出**最多八张代表帧**，优先保留圈画
 四个快捷键都可以在设置里改。
 
 > [!NOTE]
-> **想试安装版？** [v0.8.0-rc.1 预览版](https://github.com/TeaFishMeow/OttoAI/releases/tag/v0.8.0-rc.1) 提供带轮椅 Logo 的 Windows x64 安装包和便携 ZIP。两种包均未签名。请按该页的 SHA-256 校验说明核对下载，再从托盘退出 0.7.2，运行安装包即可接续原有画布。
+> **想试安装版？** [v0.8.0-rc.2 预览版](https://github.com/TeaFishMeow/OttoAI/releases/tag/v0.8.0-rc.2) 提供新的离线公式排版和画布文本选择。Windows x64 安装包和便携 ZIP 均未签名。请按该页的 SHA-256 校验说明核对下载，再从托盘退出旧版，运行安装包即可接续原有画布。
 
 <details>
 <summary><b>0.8.0 的升级方式（发布后适用）</b></summary>

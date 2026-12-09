@@ -71,6 +71,10 @@ def check_package() -> int:
                 assert restored.nodes[node.id].attachments[0].capture_id == cap.id
                 assert QImage(str(Path(tmp) / cap.file)).size() == img.size()
                 print("Persistence and PNG decoding passed", file=log)
+                from .mathlayout import typeset
+                formula, baseline, w, h = typeset(r"\frac{\sqrt{x}}{2}", 15, QColor("white"), True, 2)
+                assert w > 8 and 0 < baseline < h and not formula.isNull()
+                print("Offline math font and typesetter passed", file=log)
                 canvas = CanvasOverlay(restored, Settings(provider="mock"), lambda: None)
                 canvas.resize(960, 600)
                 canvas.sync()

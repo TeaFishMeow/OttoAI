@@ -25,7 +25,7 @@ from sdd import __version__  # noqa: E402
 from sdd.updater import REPO, SUMS_NAME, parse_version  # noqa: E402
 
 # 打进 Windows 包的 Python 发行包（以及它们的许可文件必须能找到）
-BUNDLED = ["PySide6_Essentials", "shiboken6", "pyinstaller", "winrt-runtime", "winrt-Windows.Foundation",
+BUNDLED = ["PySide6_Essentials", "shiboken6", "pyinstaller", "ziamath", "ziafont", "latex2mathml", "winrt-runtime", "winrt-Windows.Foundation",
            "winrt-Windows.Foundation.Collections", "winrt-Windows.Globalization",
            "winrt-Windows.Graphics.Imaging", "winrt-Windows.Media.Ocr", "winrt-Windows.Storage.Streams"]
 REQUIRED = {"PySide6_Essentials", "shiboken6", "pyinstaller"}     # 这几个缺许可文件就不能发布
@@ -143,6 +143,8 @@ def licenses(dist_dir: str) -> int:
         lic_field = dist.metadata.get("License-Expression") or dist.metadata.get("License") or ""
         manifest.append(f"{dist.metadata['Name']} {dist.version} ({lic_field.splitlines()[0] if lic_field else '-'}): "
                         f"{os.path.basename(folder)}/")
+    shutil.copytree(os.path.join(ROOT, "installer", "math-licenses"), os.path.join(lic, "math-licenses"))
+    manifest.append("STIX Two Math, DejaVu Sans, latex2mathml: math-licenses/")
     # Source notices accompanying the pinned Qt build and its Windows software renderer.
     with tarfile.open(os.path.join(ROOT, "installer", "qt-6.12.0-notices.tar.gz")) as bundle:
         if metadata.version("PySide6_Essentials") != "6.12.0":

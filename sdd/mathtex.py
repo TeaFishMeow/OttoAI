@@ -1,6 +1,6 @@
-"""markdown 里的数学公式（0.6.4）：只用 QPainter 排版的小型 TeX 子集，画成图片嵌进 QTextDocument。
+"""Markdown 数学公式。ZiaMath 使用 STIX Two Math 排版，Qt 负责文档基线、缓存与绘制。
 
-不依赖 QtWebEngine / MathJax / matplotlib。覆盖回答里常见的写法：
+含系统字体字符的混排及未完成的输入可使用原生绘制：
 - 定界：\\( … \\)、\\[ … \\]、$$ … $$、$ … $（$ 两侧不能是空格，后面不能紧跟数字，避免把价格当公式）；
   代码块和行内代码里的不处理；
 - 上下标、\\frac / \\dfrac / \\tfrac / \\binom、\\sqrt[n]{}、\\underbrace / \\overbrace（带 _ / ^ 标注）、
@@ -61,7 +61,7 @@ def _serif_family() -> str:
     global _SERIF
     if _SERIF is None:
         have = set(QFontDatabase.families())
-        _SERIF = next((f for f in ("Cambria Math", "STIX Two Math", "Latin Modern Math", "Cambria", "STIX Two Text",
+        _SERIF = next((f for f in ("STIX Two Math", "Latin Modern Math", "Cambria Math", "STIX Two Text", "Cambria",
                                    "FreeSerif", "DejaVu Serif", "Times New Roman", "Noto Serif", "Liberation Serif")
                        if f in have), "serif")
     return _SERIF
@@ -815,6 +815,49 @@ class _L:
         br = fm.tightBoundingRect(ch)
         need = a + d
         nat = br.height() or px
+        if need > nat * 1.25 and ch in ('(', ')', '[', ']', '{', '}', '|', '‖'):
+            # Tall delimiters are constructed at their actual height. Scaling a
+            # font outline vertically also scales its strokes and looks thin.
+            stroke = max(0.9, px * 0.07)
+            width = px * (0.48 if ch in ('(', ')', '{', '}') else 0.37)
+            if ch == '‖':
+                width = px * 0.42
+
+            def vector(p, x, y, me):
+                top, bottom = y - a, y + d
+                mid = (top + bottom) / 2
+                left, right = x + stroke, x + width - stroke
+                path = QPainterPath()
+                if ch in ('(', ')'):
+                    outer, inner = (right, left) if ch == '(' else (left, right)
+                    path.moveTo(outer, top)
+                    path.cubicTo(inner, top + need * 0.14, inner, mid - need * 0.12, inner, mid)
+                    path.cubicTo(inner, mid + need * 0.12, inner, bottom - need * 0.14, outer, bottom)
+                elif ch in ('[', ']'):
+                    side, tip = (left, right) if ch == '[' else (right, left)
+                    path.moveTo(tip, top)
+                    path.lineTo(side, top)
+                    path.lineTo(side, bottom)
+                    path.lineTo(tip, bottom)
+                elif ch in ('{', '}'):
+                    outer, inner = (right, left) if ch == '{' else (left, right)
+                    path.moveTo(outer, top)
+                    path.cubicTo(inner, top, inner, mid - need * 0.12, inner, mid - stroke)
+                    path.lineTo(outer, mid)
+                    path.lineTo(inner, mid + stroke)
+                    path.cubicTo(inner, mid + need * 0.12, inner, bottom, outer, bottom)
+                else:
+                    path.moveTo(left, top)
+                    path.lineTo(left, bottom)
+                    if ch == '‖':
+                        path.moveTo(right, top)
+                        path.lineTo(right, bottom)
+                p.save()
+                p.setPen(QPen(self.color, stroke, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+                p.setBrush(Qt.NoBrush)
+                p.drawPath(path)
+                p.restore()
+            return Paint(width, a, d, vector, kind)
         sy = max(1.0, need / nat)
         sx = min(1.35, 1.0 + (sy - 1) * 0.12)
         w = fm.horizontalAdvance(ch) * sx + px * 0.04
@@ -825,7 +868,7 @@ class _L:
             p.scale(sx, sy)
             p.setFont(f)
             p.setPen(self.color)
-            p.drawText(QPointF(-br.left() * 0 , -br.bottom()), ch)
+            p.drawText(QPointF(-br.left(), -br.bottom()), ch)
             p.restore()
         return Paint(w, a, d, fn, kind)
 
@@ -884,6 +927,14 @@ class _L:
 @lru_cache(maxsize=512)
 def _render(tex: str, px: float, rgba: int, display: bool, dpr: float):
     color = QColor.fromRgba(rgba)
+    from .mathlayout import typeset
+    try:
+        result = typeset(tex, px, color, display, dpr)
+        if result is not None:
+            return result
+    except Exception:
+        # Incomplete TeX is common while an answer streams in. Keep displaying its readable parts.
+        pass
     lay = _L(px, color, display)
     try:
         box = lay.hlist(_P(tex).parse_list(), px)
@@ -945,6 +996,7 @@ def apply_markdown(doc: QTextDocument, md: str, px: float, color, dpr: float = 1
     """代替 doc.setMarkdown(md)：公式换成图片资源，行内的和文字基线对齐，行间的单独一段居中。
     调用前先 setDefaultFont（对齐按默认字体算）。max_w>0 时，比它宽的公式按比例缩小到这个宽度。返回公式个数。"""
     spans = extract(md or "")
+    doc._sdd_formula_sources = {}
     if not spans:
         doc.setMarkdown(md or "")
         return 0
@@ -953,6 +1005,7 @@ def apply_markdown(doc: QTextDocument, md: str, px: float, color, dpr: float = 1
     for i, (a, b, tex, disp) in enumerate(spans):
         parts.append(md[last:a])
         url = f"sddmath:{i}"
+        doc._sdd_formula_sources[url] = (r'\[' + tex + r'\]') if disp else (r'\(' + tex + r'\)')
         img, base, w, h = render(tex, px * (1.08 if disp else 1.0), color, disp, dpr)
         fpx = 0
         if max_w and w > max_w:                  # 窄节点里放不下：整张按比例缩小（基线跟着缩）
@@ -973,6 +1026,11 @@ def apply_markdown(doc: QTextDocument, md: str, px: float, color, dpr: float = 1
         doc.addResource(QTextDocument.ImageResource, QUrl(url), m[4])
     _fix_images(doc, metas, font)
     return len(spans)
+
+
+def formula_sources(doc: QTextDocument) -> dict:
+    """Original TeX for embedded formulas, used when copying selected text."""
+    return getattr(doc, '_sdd_formula_sources', {})
 
 
 def _fix_images(doc, metas, font):

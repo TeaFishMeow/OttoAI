@@ -8,6 +8,7 @@ OttoAI 使用 PySide6 Essentials、Shiboken6 和 Qt 6。Qt 与 Python 绑定作�
 - Qt 的 qtbase、qtsvg、qtimageformats、qttranslations。[上游源码](https://download.qt.io/official_releases/qt/) · [Qt 开源许可说明](https://www.qt.io/development/open-source-lgpl-obligations)
 - Python、OpenSSL、PyWinRT 和 PyInstaller 启动程序。[Python](https://www.python.org/downloads/) · [OpenSSL](https://github.com/openssl/openssl) · [PyWinRT](https://github.com/pywinrt/pywinrt) · [PyInstaller](https://github.com/pyinstaller/pyinstaller)
 - Windows 运行库由 Microsoft 提供。Qt 的软件 OpenGL 渲染器基于 Mesa。[Mesa 许可](https://docs.mesa3d.org/license.html)
+- 离线公式排版使用 ZiaMath、ZiaFont 和 latex2mathml，随包提供 STIX Two Math 和 DejaVu Sans 字体。[ZiaMath](https://github.com/cdelker/ziamath) · [字体和解析器许可](installer/math-licenses)
 
 程序目录里的 `licenses/` 包含上述组件的许可文本和上游第三方组件声明，`licenses/MANIFEST.txt` 列出这一版实际打包的组件与版本。每个版本的 [Release](https://github.com/TeaFishMeow/OttoAI/releases) 都附带：
 

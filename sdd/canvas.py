@@ -27,7 +27,7 @@ import time
 from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (QAbstractTextDocumentLayout, QAction, QColor, QCursor, QFont, QFontMetricsF, QKeySequence,
                            QPainter, QPainterPath, QPalette, QPen, QPixmap, QPixmapCache, QPolygonF, QTextDocument,
-                           QTextLayout, QTextOption, QTransform)
+                           QTextCursor, QTextLayout, QTextOption, QTransform)
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import (QApplication, QComboBox, QDialog, QDialogButtonBox, QFrame, QGraphicsItem, QGraphicsObject, QGraphicsPixmapItem,
                                QGraphicsScene, QGraphicsView, QHBoxLayout, QLabel, QLineEdit, QListWidget,
@@ -279,6 +279,14 @@ class _Para:
     def line_top(self, i: int) -> float:
         return self._lines[i][0] if 0 <= i < len(self._lines) else 0.0
 
+    def position_at(self, point, max_lines=None):
+        count = self.line_count() if max_lines is None else min(max_lines, self.line_count())
+        for i in range(count):
+            line = self._lay.lineAt(i)
+            if point.y() < line.y() + line.height() or i == count - 1:
+                return line.xToCursor(point.x())
+        return 0
+
     def first_line_h(self) -> float:
         return self._lines[0][1] if self._lines else QFontMetricsF(self.font).height()
 
@@ -336,6 +344,9 @@ class NodeItem(QGraphicsObject):
         self._body_top = HEADER          # 草稿：大图区（会滚动）从这里开始
         self._corner_rect = QRectF()     # 右上角时间 / 状态（悬停看完整时间）
         self._answer_doc = QTextDocument()
+        self._answer_selection = QTextCursor(self._answer_doc)
+        self._answer_anchor = None
+        self._prompt_selection = None
         self._doc_key = None
         self._drag = None
         self._stroke = None
@@ -420,11 +431,43 @@ class NodeItem(QGraphicsObject):
             dpr = max(2.0, self.c.devicePixelRatioF())           # 画布可以放大：公式按 2 倍以上的清晰度画
             apply_markdown(self._answer_doc, n.answer or "", 13,
                            theme.ERR_TEXT if n.status == ERROR else INK, dpr, max_w=inner)
+            self._answer_selection = QTextCursor(self._answer_doc)
+            self._answer_anchor = None
             # 文档自带的页边距画的时候抵掉（见 _answer_margin），这样回答和提示词左边对齐
             self._answer_doc.setTextWidth(inner + 2 * self._answer_doc.documentMargin())
 
     def _answer_margin(self) -> float:
         return self._answer_doc.documentMargin()
+
+    def _answer_position(self, pos):
+        ar = self.answer_rect()
+        m = self._answer_margin()
+        point = QPointF(pos.x() - ar.left() + m, pos.y() - ar.top() + self.scroll + m)
+        return self._answer_doc.documentLayout().hitTest(point, Qt.FuzzyHit)
+
+    def _copy_answer_selection(self):
+        cur = self._answer_selection
+        if not cur.hasSelection():
+            return
+        # QTextDocument stores images as object replacement characters. Copy the
+        # original TeX instead, so a selected formula remains usable elsewhere.
+        from .mathtex import formula_sources
+        sources = formula_sources(self._answer_doc)
+        text = cur.selectedText()
+        if '\ufffc' in text:
+            start = cur.selectionStart()
+            parts = text.split('\ufffc')
+            result = [parts[0]]
+            pos = start
+            for before, after in zip(parts, parts[1:]):
+                pos += len(before.encode("utf-16-le")) // 2
+                cursor = QTextCursor(self._answer_doc)
+                cursor.setPosition(pos)
+                cursor.setPosition(pos + 1, QTextCursor.KeepAnchor)
+                result.extend((sources.get(cursor.charFormat().toImageFormat().name(), ''), after))
+                pos += 1
+            text = ''.join(result)
+        QApplication.clipboard().setText(text.replace('\u2029', '\n').replace('\u2028', '\n'))
 
     # ------------------------------------------------------------ 工作过程（0.6.6）
     def running(self) -> bool:
@@ -834,7 +877,7 @@ class NodeItem(QGraphicsObject):
                 v = motion.lerp(start, 0.0, e)
                 done = x > 0.5
             self._apply_lift(1.0 if (done and on) else (0.0 if done else v))
-            self.c.view.bg_dirty()               # 放大时挂点跟着动：连线（画在背景里）一起更新
+            self.c.view.bg_dirty((self.node.id,))
             if done and not on:
                 self.setZValue(1)
             return not done
@@ -1247,6 +1290,15 @@ class NodeItem(QGraphicsObject):
     def _paint_prompt(self, p, max_lines=None, last_w=None):
         """提示词（最上面）+ 右上角的时间 / 状态，和提示词第一行竖直居中对齐。"""
         pr = self._prompt_rect
+        if self._prompt_selection:
+            lo, hi = sorted(self._prompt_selection)
+            for i, (y, h, _, start, length) in enumerate(self._prompt_p._lines[:max_lines]):
+                a, b = max(start, lo), min(start + length, hi)
+                if a < b:
+                    line = self._prompt_p._lay.lineAt(i)
+                    x1, x2 = line.cursorToX(a)[0], line.cursorToX(b)[0]
+                    bounds = QRectF(pr.x() + min(x1, x2), pr.y() + y, abs(x2 - x1), h)
+                    p.fillRect(bounds.intersected(pr), theme.color("accent", 90))
         self._prompt_p.draw(p, pr.topLeft(), self._prompt_color(), max_lines, last_w)
         self._corner_rect = _paint_corner(p, self._corner(), self.body().width() - PAD, pr.top(),
                                           self._prompt_p.first_line_h())
@@ -1367,7 +1419,14 @@ class NodeItem(QGraphicsObject):
         else:
             m = self._answer_margin()
             p.translate(ar.left() - m, ar.top() - self.scroll - m)
-            self._answer_doc.documentLayout().draw(p, self._ctx(theme.ERR_TEXT if n.status == ERROR else INK))
+            ctx = self._ctx(theme.ERR_TEXT if n.status == ERROR else INK)
+            ctx.selections = []
+            if self._answer_selection.hasSelection():
+                sel = QAbstractTextDocumentLayout.Selection()
+                sel.cursor = self._answer_selection
+                sel.format.setBackground(theme.color('accent', 90))
+                ctx.selections = [sel]
+            self._answer_doc.documentLayout().draw(p, ctx)
         p.restore()
         if self.can_scroll():
             self._scrollbar(p, ar.adjusted(0, 0, PAD - 2, 0), self.scroll, self._answer_h - self.answer_view_h())
@@ -1644,6 +1703,8 @@ class NodeItem(QGraphicsObject):
         b = self.body()
         if th:
             self.setCursor(Qt.PointingHandCursor)
+        elif self.split and (self.node.answer and self.answer_rect().contains(pos) or self._prompt_rect.contains(pos)):
+            self.setCursor(Qt.IBeamCursor)
         elif self.split and self.prompt_elided and self._prompt_rect.contains(pos):
             self.setCursor(Qt.PointingHandCursor)
         elif self.mode == "open" and pos.x() > b.width() - GRIP and pos.y() > b.height() - GRIP:
@@ -1681,8 +1742,30 @@ class NodeItem(QGraphicsObject):
             return
         th = self.thumb_at(pos)
         on_prompt = self.split and self.prompt_elided and self._prompt_rect.contains(pos)
+        prompt_text = self.split and self.node.prompt and self._prompt_rect.contains(pos)
+        answer_text = self.split and self.node.answer and self.answer_rect().contains(pos)
         on_process = self.split and not self._process_rect.isNull() and self._process_rect.contains(pos)
         self.c.select(self.node.id, frame=False)   # 指针正按在节点上：不移动视图，否则圈画/拖动会错位
+        self._prompt_selection = None
+        if prompt_text:
+            self._answer_selection.clearSelection()
+            hit = self._prompt_p.position_at(pos - self._prompt_rect.topLeft(), None if self.prompt_full else PROMPT_LINES)
+            self._prompt_selection = (hit, hit)
+            self._drag = ("select_prompt", on_prompt, e.scenePos())
+            self.setFlag(QGraphicsItem.ItemIsFocusable, True)
+            self.setFocus()
+            self.update()
+            e.accept()
+            return
+        if answer_text and not self.running():
+            self._answer_anchor = self._answer_position(pos)
+            self._answer_selection.setPosition(self._answer_anchor)
+            self._drag = ('select_answer',)
+            self.setFlag(QGraphicsItem.ItemIsFocusable, True)
+            self.setFocus()
+            self.update()
+            e.accept()
+            return
         if th is not None:
             # 缩略图：单击 = 灯箱；按住拖动 = 移动节点（拖出 CLICK_SLOP 后变成移动）
             self._drag = ("click", e.scenePos(), self.pos(), ("thumb", th[0]))
@@ -1714,6 +1797,21 @@ class NodeItem(QGraphicsObject):
     def mouseMoveEvent(self, e):
         if not self._drag:
             return
+        if self._drag[0] == 'select_prompt':
+            hit = self._prompt_p.position_at(e.pos() - self._prompt_rect.topLeft(), None if self.prompt_full else PROMPT_LINES)
+            self._prompt_selection = (self._prompt_selection[0], hit)
+            self.update()
+            e.accept()
+            return
+        if self._drag[0] == 'select_answer':
+            if self._answer_anchor is None:
+                self._drag = None
+                return
+            self._answer_selection.setPosition(self._answer_anchor)
+            self._answer_selection.setPosition(self._answer_position(e.pos()), QTextCursor.KeepAnchor)
+            self.update()
+            e.accept()
+            return
         if self._drag[0] == "click":
             d = e.scenePos() - self._drag[1]
             if abs(d.x()) + abs(d.y()) * 1.0 > CLICK_SLOP / max(0.1, self.c.view.transform().m11()):
@@ -1730,14 +1828,14 @@ class NodeItem(QGraphicsObject):
                     it.setPos(start + d)
                     it.node.x, it.node.y = it.pos().x(), it.pos().y()
                     it.node.meta.pop("home", None)       # 用户亲手放的位置就是新的原位
-            self.c.on_item_moved()
+            self.c.on_item_moved(self._drag[2].keys())
             return
         if self._drag[0] == "move":
             self.set_lifted(True)
             self.setPos(self._drag[2] + (e.scenePos() - self._drag[1]))
             self.node.x, self.node.y = self.pos().x(), self.pos().y()
             self.node.meta.pop("home", None)
-            self.c.on_item_moved()
+            self.c.on_item_moved((self.node.id,))
         elif self._drag[0] == "resize":
             d = e.scenePos() - self._drag[1]
             self.node.w = max(260, self._drag[2].width() + d.x())
@@ -1757,6 +1855,18 @@ class NodeItem(QGraphicsObject):
         self.c.view.item_drag = False
         if self._drag:
             kind = self._drag[0]
+            if kind == 'select_prompt':
+                if self._drag[1] and (e.scenePos() - self._drag[2]).manhattanLength() < CLICK_SLOP:
+                    self.prompt_full = not self.prompt_full
+                    self.relayout()
+                    self.c.reposition_overlays()
+                self._drag = None
+                e.accept()
+                return
+            if kind == 'select_answer':
+                self._drag = None
+                e.accept()
+                return
             if kind == "group":
                 self._drag = None
                 self.c.request_save()
@@ -1778,6 +1888,31 @@ class NodeItem(QGraphicsObject):
             self.c.request_save()
             if kind == "draw":
                 self.c.reposition_overlays()     # 出现"撤销一笔"
+
+    def keyPressEvent(self, e):
+        if self._prompt_selection is not None:
+            text = self._prompt_p.toPlainText().replace("\r\n", "\n").encode("utf-16-le")
+            if e.matches(QKeySequence.SelectAll):
+                self._prompt_selection = (0, len(text) // 2)
+                self.update()
+                e.accept()
+                return
+            if e.matches(QKeySequence.Copy):
+                a, b = sorted(self._prompt_selection)
+                if a < b:
+                    QApplication.clipboard().setText(text[a*2:b*2].decode("utf-16-le"))
+                e.accept()
+                return
+        if e.matches(QKeySequence.SelectAll) and self.split and self.node.answer:
+            self._answer_selection.select(QTextCursor.Document)
+            self.update()
+            e.accept()
+            return
+        if e.matches(QKeySequence.Copy) and self._answer_selection.hasSelection():
+            self._copy_answer_selection()
+            e.accept()
+            return
+        super().keyPressEvent(e)
 
     def thumb_scene_rect(self, att_index) -> QRectF:
         """缩略图（或草稿大图）在场景里的矩形：灯箱的同图过渡从这里出发、回到这里。"""
@@ -2106,6 +2241,7 @@ class Scene(QGraphicsScene):
         self.setSceneRect(-1e6, -1e6, 2e6, 2e6)
         self._tile_key = None
         self._tile = None
+        self._zoom_grid = None
 
     TILE_MAX = 1024         # 贴图边长上限（设备像素）；512 时有的格距找不到够准的格数（整屏误差 1.3px）
 
@@ -2179,6 +2315,29 @@ class Scene(QGraphicsScene):
         dev = p.device()
         dpr = dev.devicePixelRatioF() if dev is not None else 1.0
         world = p.worldTransform()
+        if self.c.view._zooming_cache:
+            # A continuously changing zoom would rebuild and upload a different grid texture each frame.
+            # Repeat one cell at the current scene scale; return to pixel-aligned dots when zoom settles.
+            key = (bg.rgba(), theme.GRID.rgba(), round(dpr * z, 1))
+            if self._zoom_grid is None or self._zoom_grid[0] != key:
+                side = 128
+                pm = QPixmap(side, side)
+                pm.fill(bg)
+                with QPainter(pm) as painter:
+                    painter.setRenderHint(QPainter.Antialiasing)
+                    painter.setPen(Qt.NoPen)
+                    painter.setBrush(theme.GRID)
+                    r = side / (self.GRID_STEP * max(0.1, key[2]) / dpr)
+                    painter.drawEllipse(QPointF(side/2, side/2), r, r)
+                self._zoom_grid = (key, pm)
+            pm = self._zoom_grid[1]
+            brush = QBrush(pm)
+            transform = QTransform.fromTranslate(-self.GRID_STEP/2, -self.GRID_STEP/2)
+            transform.scale(self.GRID_STEP / pm.width(), self.GRID_STEP / pm.height())
+            brush.setTransform(transform)
+            p.setRenderHint(QPainter.SmoothPixmapTransform)
+            p.fillRect(rect, brush)
+            return
         tile, c = self._grid_tile(self.GRID_STEP * z * dpr, dpr, bg)
         t = tile.width()
         o = world.map(QPointF(0, 0)) * dpr                 # 场景原点在设备上的位置；网格点在 GRID_STEP 的整数倍上
@@ -2552,13 +2711,12 @@ class View(QGraphicsView):
         return (self._pan is not None or bool(self.travel and self.travel["active"])
                 or self._zoom_target is not None or t.has(("fling", id(self))) or t.has(("glide", id(self))))
 
-    def bg_dirty(self):
+    def bg_dirty(self, moved=None):
         """连线 / 底色变了：连线在下一帧画之前重算（只有真的变了的那几条重画），背景整个重画一次。"""
         # 立刻重算（约 0.5ms），不要等到 paintEvent 里：画的过程中改连线会让 Qt 再排一帧——
         # 实测 Windows 拖节点时每次移动画两帧，帧率 164 看着很高，内容其实只有 90 次/秒
-        self.c._edges_dirty = True
         if hasattr(self.c, "edges"):
-            self.c.sync_edges()
+            self.c.sync_edges(None if self.c._edges_dirty else moved)
         self.viewport().update()
 
     def wheelEvent(self, e):
@@ -4028,10 +4186,8 @@ class CanvasOverlay(QWidget):
         theme.subscribe(self._on_theme)
 
         self._save_timer = QTimer(self, singleShot=True, interval=700, timeout=self.store.save)
-        self._flush = QTimer(self, interval=60, timeout=self._flush_dirty)
-        self._flush.start()
+        self._flush = QTimer(self, singleShot=True, interval=60, timeout=self._flush_dirty)
         self._anim = QTimer(self, interval=400, timeout=self._animate)
-        self._anim.start()
         self.sync()
         self._center_initial()
 
@@ -4212,6 +4368,7 @@ class CanvasOverlay(QWidget):
         if appear and not self.isVisible():
             self._set_opacity(0.0)
         self.show()
+        self._update_animation_timer()
         if appear:
             self._fade_window(1.0, self.FADE_IN_S)
         else:
@@ -4314,6 +4471,7 @@ class CanvasOverlay(QWidget):
     def hide_canvas(self, animate: bool = False):
         """animate=True：用户自己收起（Esc / 关闭键 / 快捷键）时淡出。程序为了截图而隐藏时必须立即消失（不截到自己）。"""
         self.cancel_carry()
+        self._anim.stop()
         self.view.stop_travel()
         self.view.stop_fling()
         self.view.stop_glide()
@@ -4476,6 +4634,7 @@ class CanvasOverlay(QWidget):
                 self.items[nid] = it
                 self.scene.addItem(it)
         self.refresh_modes()
+        self._update_animation_timer()
         self._update_hint()          # 空画布的快捷键提示：有了第一个节点（包括终端里来的轮次）就收起
 
     def refresh_modes(self):
@@ -4528,8 +4687,8 @@ class CanvasOverlay(QWidget):
     def request_save(self):
         self._save_timer.start()
 
-    def on_item_moved(self):
-        self.view.bg_dirty()
+    def on_item_moved(self, moved=None):
+        self.view.bg_dirty(moved)
         self.reposition_overlays()
 
     def on_active_path(self, nid):
@@ -4545,11 +4704,29 @@ class CanvasOverlay(QWidget):
                     self.items[nid].relayout()
             self._dirty.clear()
             self.reposition_overlays()
+        self._update_animation_timer()
+
+    def _mark_dirty(self, nid):
+        self._dirty.add(nid)
+        if not self._flush.isActive():
+            self._flush.start()
+
+    def _update_animation_timer(self):
+        active = self.isVisible() and any(it.node.status in (PENDING, STREAMING) and not it.node.answer
+                                          for it in self.items.values())
+        if active and not self._anim.isActive():
+            self._anim.start()
+        elif not active:
+            self._anim.stop()
 
     def _animate(self):
+        if not self.isVisible():
+            self._anim.stop()
+            return
         for nid, it in self.items.items():
             if it.node.status in (PENDING, STREAMING) and not it.node.answer:
                 it.update()
+        self._update_animation_timer()
 
     # ------------------------------------------------------------ 选择与输入框
     def select(self, nid, frame=True):
@@ -4808,7 +4985,7 @@ class CanvasOverlay(QWidget):
             it.update()
         self.view.bg_dirty()                     # 当前路径的高亮可能变了
 
-    def sync_edges(self):
+    def sync_edges(self, moved=None):
         """按现在的节点位置 / 形态 / 当前路径重算每条连线；没变的不动（缓存图留着），变了的重画，多的删、少的补。"""
         self._edges_dirty = False
         active = set()
@@ -4816,7 +4993,11 @@ class CanvasOverlay(QWidget):
             active = {n.id for n in self.store.path_to(self.active_id) if n.parent is not None}
         link, acc = QColor(theme.LINK), theme.color("accent", 150)
         seen = set()
-        for nid, it in self.items.items():
+        candidates = self.items.items()
+        if moved is not None:
+            moved = set(moved)
+            candidates = ((nid, it) for nid, it in candidates if nid in moved or it.node.parent in moved)
+        for nid, it in candidates:
             par = self.items.get(it.node.parent) if it.node.parent else None
             if par is None:
                 continue
@@ -4846,8 +5027,9 @@ class CanvasOverlay(QWidget):
             e.set_edge(key, edge_path(a, ar, b, br_), pen)
             if e.hot_until and not self._edge_cool.isActive():
                 self._edge_cool.start()
-        for nid in [k for k in self.edges if k not in seen]:
-            self.scene.removeItem(self.edges.pop(nid))
+        if moved is None:
+            for nid in self.edges.keys() - seen:
+                self.scene.removeItem(self.edges.pop(nid))
 
     def _cool_edges(self):
         """静止下来的连线换回缓存（缩放过程中不动，缩放结束时统一换回）。"""
@@ -4993,13 +5175,13 @@ class CanvasOverlay(QWidget):
             if node:
                 node.status = STREAMING
                 node.answer += t
-                self._dirty.add(nid)
+                self._mark_dirty(nid)
 
         def on_done(_):
             node = self.store.nodes.get(nid)
             if node:
                 node.status = DONE
-                self._dirty.add(nid)
+                self._mark_dirty(nid)
                 self.refresh_modes()
                 self.request_save()
 
@@ -5008,7 +5190,7 @@ class CanvasOverlay(QWidget):
             if node:
                 node.status = ERROR
                 node.answer = (node.answer + "\n\n" if node.answer else "") + f"**出错**：{msg}"
-                self._dirty.add(nid)
+                self._mark_dirty(nid)
                 self.request_save()
 
         self._tasks[nid] = run_task(work, on_done, on_fail, on_delta, with_cancel=True)
@@ -5028,7 +5210,7 @@ class CanvasOverlay(QWidget):
         if n and n.status in (PENDING, STREAMING):
             n.status = ERROR
             n.answer = (n.answer + "\n\n" if n.answer else "") + "（已停止）"
-            self._dirty.add(nid)
+            self._mark_dirty(nid)
             self.request_save()
 
     def new_root_draft(self, capture_ids, at: QPointF = None):
@@ -5544,7 +5726,7 @@ class CanvasOverlay(QWidget):
     def _on_session_node(self, nid):
         self.sync()                       # 终端里进行的轮次会新增节点
         if nid in self.items:
-            self._dirty.add(nid)
+            self._mark_dirty(nid)
         self.refresh_modes()
         self.request_save()
 

@@ -163,6 +163,8 @@ class Ticker(QObject):
 
     def remove(self, key):
         self._subs.pop(key, None)
+        if not self._subs:
+            self._timer.stop()
 
     def has(self, key) -> bool:
         return key in self._subs

@@ -177,6 +177,14 @@ def record_of(vals: dict, kind: str):
     return transcripts.load(kind, path)
 
 
+def _record_stamp(path):
+    try:
+        st = os.stat(path)
+        return st.st_mtime_ns, st.st_size, st.st_ino
+    except OSError:
+        return None
+
+
 def record_index(rec, sent: str, start: int, truncated: bool = False) -> int:
     """记录里"我们这一问"的序号（不早于 start）。**只按提问的文字认**：
     认不出就是还没写进记录——记录里多出来的另一轮可能是用户同时在终端里问的，不能当成我们这一问
@@ -526,7 +534,14 @@ def check_session(mux: Mux, ses_vals: dict) -> dict:
     s = screen_of(mux, p, kind)
     out = {"state": s.state, "detail": s.detail, "kind": kind, "pane_id": p.pane_id, "turns": _turn_rows(s)}
     out.update(bind_record(mux, p, kind, s, ses_vals))
-    out["rec"] = record_rows(record_of(ses_vals, kind)) if ses_vals.get("transcript_id") else None
+    tid = ses_vals.get("transcript_id")
+    if tid:
+        path = ses_vals.get("transcript_path") or transcripts.locate(kind, tid)
+        stamp = _record_stamp(path) if path else None
+        if stamp is not None:
+            ses_vals["transcript_path"] = path
+            out["record_observed"] = (tid, path, stamp)
+    out["rec"] = record_rows(record_of(ses_vals, kind)) if tid else None
     return out
 
 
@@ -540,7 +555,7 @@ def bind_record(mux: Mux, p: PaneInfo, kind: str, s, vals: dict, created: float 
     - 都没有时，屏幕上最近几轮能在记录里连续对上、且只有一份对得上（transcripts.find）。
     认不准就不绑定：之后照旧按屏幕工作。"""
     ident = agent_identity(p)
-    sid = bound_transcript_id(kind, p.path, ident, agent_cmdline(ident["pid"]))
+    sid = bound_transcript_id(kind, p.path, ident)
     why = "pid" if sid else ""
     if not sid and not vals.get("transcript_id"):
         active = bool(s.turns and not s.turns[-1].complete and s.state in ("busy", "approval"))
@@ -629,13 +644,13 @@ def claude_pid_session(identity: dict, cwd: str = "") -> str:
         return ""
 
 
-def bound_transcript_id(kind, cwd, identity, cmdline):
+def bound_transcript_id(kind, cwd, identity, cmdline=None):
     """这个 Agent 进程现在写的是哪一段记录。Claude 优先认 pid 文件（反映 /clear 之后的新会话），其次命令行里的 id。"""
     if kind == "claude":
         sid = claude_pid_session(identity, cwd)
         if sid:
             return sid
-    return transcripts.session_hint(cmdline)
+    return transcripts.session_hint(agent_cmdline(identity["pid"]) if cmdline is None else cmdline)
 
 
 def read_history(mux: Mux, p: PaneInfo, kind: str, chain_keys: list, pointer_key, vals: dict = None,
@@ -656,7 +671,7 @@ def read_history(mux: Mux, p: PaneInfo, kind: str, chain_keys: list, pointer_key
                 "source": "transcript", "path": trn.path, "note": ""}
     if trn is None:
         ident = agent_identity(p)
-        hint = bound_transcript_id(kind, p.path, ident, agent_cmdline(ident["pid"]))
+        hint = bound_transcript_id(kind, p.path, ident)
         trn = transcripts.find(kind, p.path, [t.key for t in done], hint)
     note = ""
     if trn is not None:
@@ -1060,6 +1075,7 @@ class SessionManager(QObject):
         self._turns = {}             # session id -> 正在发送/等待的 Task
         self._turn_node = {}         # session id -> 节点 id
         self._checks = {}            # session id -> 核对 Task
+        self._observed_records = {}  # 空闲时只检查已绑定记录；定期完整核对仍能发现换进程、/clear 和终端草稿。
         self._forks = {}             # 一次性分叉的节点 id -> Task
         self._idle_seen = {}         # session id -> 连续几次核对是空闲（排队发送的缓冲）
         self._steers = {}            # session id -> 正在送进去的插话 Task（同一会话一次一句）
@@ -1536,6 +1552,11 @@ class SessionManager(QObject):
                 return
             s.state, s.state_detail, s.checked = res["state"], res["detail"], time.time()
             self._apply_bind(s, res)
+            observation = res.get("record_observed")
+            if observation and observation[0] == s.transcript_id:
+                self._observed_records[sid] = (*observation, time.monotonic())
+            else:
+                self._observed_records.pop(sid, None)
             self._reconcile(s, res["turns"], res["state"], res.get("rec"))
             self.changed.emit(sid)
             self._dispatch(s, res["state"])
@@ -1567,8 +1588,17 @@ class SessionManager(QObject):
         if not self.active:
             return
         self._tick = getattr(self, "_tick", 0) + 1
+        for sid in self._observed_records.keys() - self.store.sessions.keys():
+            self._observed_records.pop(sid)
         for sid, s in list(self.store.sessions.items()):
             if sid in self._turns:
+                continue
+            observed = self._observed_records.get(sid)
+            if s.state == "idle" and observed and observed[0] == s.transcript_id and not self.store.queue_of(sid):
+                _, path, stamp, checked = observed
+                if time.monotonic() - checked < 30 and _record_stamp(path) == stamp:
+                    continue
+                self.check(sid)
                 continue
             if s.state in ("busy", "approval", "checking", "draft"):
                 self.check(sid)
