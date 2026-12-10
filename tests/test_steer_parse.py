@@ -1,7 +1,18 @@
 """0.6.6：Agent 回答过程中插进来的追问、每一轮的工作过程（steps）。记录格式照本机 Claude Code 2.1.332 / Codex 的结构合成。"""
 import json
 
-from sdd import transcripts
+import pytest
+
+from sdd import i18n, transcripts
+
+
+@pytest.fixture(autouse=True)
+def chinese_ui():
+    """Tool titles are localized; these assertions check the Chinese default text."""
+    prev = i18n.language()
+    i18n.set_language("zh")
+    yield
+    i18n.set_language(prev)
 
 
 def _write(tmp_path, name, rows):

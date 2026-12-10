@@ -15,18 +15,21 @@ import urllib.error
 import urllib.request
 from dataclasses import dataclass
 from typing import Callable, Iterable, Optional
+from .i18n import tr
 
-SYSTEM_CHAT = (
-    "你是一个常驻桌面的助手。用户会截取屏幕片段（可能带有红色圈画标记，标记处是用户关心的位置）并提问。"
-    "回答简洁、直接、用中文（除非用户用别的语言）。优先回答圈画处。使用 Markdown。"
-)
+# Prompt text lives in the catalogs under these keys; translate at call time so a
+# language switch applies without reimporting this module.
+SYSTEM_CHAT = "ai.chat_system_prompt"
 
-SYSTEM_GLOSS = (
-    "你是阅读辅助器。用户在看屏幕上的一段内容，你要找出其中【这个读者】可能看不懂的词、术语、缩写、梗、专有名词、"
-    "复杂短语或符号，并估计困惑度 confusion（0~1：1=几乎肯定看不懂，0.5=可能不懂，0.2=大多数人懂）。"
-    "务必覆盖从低到高的不同困惑度（便于读者用阈值滑块调节），通常给 12~40 个。"
-    "每项给一句极短的中文解释 brief（不超过 30 字）。只输出 JSON，不要任何其他文字。"
-)
+SYSTEM_GLOSS = "ai.gloss_system_prompt"
+
+
+def system_chat() -> str:
+    return tr(SYSTEM_CHAT)
+
+
+def system_gloss() -> str:
+    return tr(SYSTEM_GLOSS)
 
 
 @dataclass
@@ -50,7 +53,7 @@ def _post(url: str, headers: dict, body: dict, timeout=120):
         msg = e.read().decode("utf-8", "replace")[:800]
         raise AIError(f"HTTP {e.code}: {msg}") from None
     except urllib.error.URLError as e:
-        raise AIError(f"网络错误：{e.reason}") from None
+        raise AIError(tr("ai.network_error").format(reason=e.reason)) from None
 
 
 def _sse_lines(resp) -> Iterable[str]:
@@ -74,7 +77,7 @@ def _anthropic_messages(turns):
                 content.append({"type": "text", "text": im.label})
             content.append({"type": "image", "source": {"type": "base64", "media_type": "image/png",
                                                         "data": _b64(im.png)}})
-        content.append({"type": "text", "text": text or "（见图）"})
+        content.append({"type": "text", "text": text or tr("agents.see_image")})
         if msgs and msgs[-1]["role"] == role:
             msgs[-1]["content"].extend(content)
         else:
@@ -93,7 +96,7 @@ def _openai_messages(system, turns):
             if im.label:
                 content.append({"type": "text", "text": im.label})
             content.append({"type": "image_url", "image_url": {"url": "data:image/png;base64," + _b64(im.png)}})
-        content.append({"type": "text", "text": text or "（见图）"})
+        content.append({"type": "text", "text": text or tr("agents.see_image")})
         msgs.append({"role": "user", "content": content})
     return msgs
 
@@ -130,7 +133,7 @@ class Client:
             infos = REGISTRY.wait(wait)
             info = infos.get(kind)
             if info is None:
-                raise AIError(f"没有检测到 {kind} CLI，请在设置里点「重新检测」")
+                raise AIError(tr("ai.cli_detected_click_detect_again").format(kind=kind))
             if not info.usable:
                 raise AIError(info.label())
             self.agent = info
@@ -160,7 +163,7 @@ class Client:
             except agents.CliError as e:
                 raise AIError(str(e)) from None
             except OSError as e:
-                raise AIError(f"无法启动 {self.agent.path}：{e}") from None
+                raise AIError(tr("ai.could_not_start").format(path=self.agent.path, err=e)) from None
             return "".join(out)
 
         if self.provider == "mock":
@@ -173,7 +176,7 @@ class Client:
 
         if self.provider == "anthropic":
             if not self.key:
-                raise AIError("未设置 Anthropic API Key，请在设置里填写")
+                raise AIError(tr("ai.anthropic_api_key_set_enter"))
             body = {"model": model, "max_tokens": max_tokens, "system": system,
                     "messages": _anthropic_messages(turns), "stream": True}
             resp = _post(self.base + "/v1/messages",
@@ -210,7 +213,7 @@ class Client:
                         if t:
                             emit(t)
             return "".join(out)
-        raise AIError(f"未知 provider：{self.provider}")
+        raise AIError(tr("ai.unknown_provider").format(provider=self.provider))
 
     def complete(self, system, turns, fast=False, max_tokens=2048, cancel=None) -> str:
         return self.stream(system, turns, lambda _t: None, fast=fast, max_tokens=max_tokens, cancel=cancel)
@@ -225,15 +228,12 @@ class Client:
             return _mock_gloss(lines)
         if lines:
             listing = "\n".join(f"{i}: {join_words([w['text'] for w in ln])}" for i, ln in enumerate(lines))
-            ask = (f"读者画像：{profile}\n\n下面是屏幕截图 OCR 的逐行文本（行号: 内容）。"
-                   "术语 text 必须是某一行中原样出现的连续片段。\n"
-                   f"{listing}\n\n输出格式："
-                   '{"terms":[{"text":"原文片段","line":行号,"confusion":0.0,"brief":"一句话解释"}]}')
+            ask = tr("ai.reader_profile_below_screen_capture").format(profile=profile, listing=listing) + \
+                '{"terms":[{"text":"原文片段","line":行号,"confusion":0.0,"brief":"一句话解释"}]}'
         else:
-            ask = (f"读者画像：{profile}\n\n请直接阅读截图。为每个术语给出它在图中的位置 box=[x0,y0,x1,y1]，"
-                   "坐标按图片宽高归一化到 0~1000。输出格式："
-                   '{"terms":[{"text":"原文片段","box":[x0,y0,x1,y1],"confusion":0.0,"brief":"一句话解释"}]}')
-        raw = self.complete(SYSTEM_GLOSS, [("user", ask, [ChatImage(png)])], fast=True, max_tokens=4096,
+            ask = tr("ai.reader_profile_read_screenshot_directly").format(profile=profile) + \
+                '{"terms":[{"text":"原文片段","box":[x0,y0,x1,y1],"confusion":0.0,"brief":"一句话解释"}]}'
+        raw = self.complete(system_gloss(), [("user", ask, [ChatImage(png)])], fast=True, max_tokens=4096,
                             cancel=cancel)
         data = parse_json(raw)
         items = data.get("terms", []) if isinstance(data, dict) else []
@@ -257,10 +257,8 @@ class Client:
         return out
 
     def explain(self, term: str, png: bytes, context_text: str, profile: str, on_delta, cancel=None) -> str:
-        ask = (f"读者画像：{profile}\n截图中的文字：\n{context_text[:3000]}\n\n"
-               f"请结合截图上下文解释「{term}」：它在这里是什么意思、为什么出现在这里。"
-               "3~6 句话，必要时给一个小例子。不要寒暄。")
-        return self.stream(SYSTEM_CHAT, [("user", ask, [ChatImage(png)])], on_delta, fast=True,
+        ask = tr("ai.reader_profile_text_screenshot_using").format(profile=profile, text=context_text[:3000], term=term)
+        return self.stream(system_chat(), [("user", ask, [ChatImage(png)])], on_delta, fast=True,
                            max_tokens=800, cancel=cancel)
 
 
@@ -349,12 +347,11 @@ def _mock_chat(turns):
     n_img = sum(len(t[2]) for t in turns)
     n_vid = sum(1 for t in turns for im in t[2] if im.label.startswith("【录屏"))
     depth = sum(1 for t in turns if t[0] == "user")
-    vid = f"（其中含 {n_vid} 段录屏）" if n_vid else ""
+    vid = tr("ai.including_recording_segments").format(n=n_vid) if n_vid else ""
     times = [im.label.split("t=")[-1] for t in turns for im in t[2] if "t=" in im.label]
-    tl = f"\n\n录屏帧时间点：{', '.join(times)}" if times else ""
-    reply = (f"**（离线演示模式）** 第 {depth} 轮提问，上下文共 {n_img} 张截图{vid}。{tl}\n\n"
-             f"你问的是：「{text.strip() or '（只有图）'}」\n\n"
-             "在设置里填入 API Key 或登录本机 CLI 即可得到真实回答。")
+    tl = ("\n\n" + tr("ai.recording_frame_timestamps").format(times=", ".join(times))) if times else ""
+    reply = tr("ai.offline_demo_mode_question_context").format(
+        depth=depth, n_img=n_img, vid=vid, tl=tl, question=text.strip() or tr("ai.image_only"))
     for i in range(0, len(reply), 6):
         yield reply[i:i + 6]
 
@@ -373,5 +370,5 @@ def _mock_gloss(lines):
             conf = min(1.0, (len(t) - 3) / 9 + (0.25 if any(c.isupper() for c in t[1:]) else 0))
             for rect in locate(t, [ln]):
                 out.append({"text": t, "rect": rect, "confusion": round(conf, 2),
-                            "brief": f"（演示）「{t}」的一句话解释"})
+                            "brief": tr("ai.demo_explanation_of").format(term=t)})
     return out

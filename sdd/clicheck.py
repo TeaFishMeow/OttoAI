@@ -25,6 +25,8 @@ from PySide6.QtGui import QColor, QFont, QImage, QPainter
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
+from .i18n import tr
+
 ALPHA = "ACDEFHJKMNPRTUVWXY3479"
 WORDS = ["APPLE", "RIVER", "TIGER", "CLOUD", "PIANO", "MANGO", "ROBOT", "CANDLE", "LEMON", "ROCKET",
          "PEPPER", "BRIDGE", "CASTLE", "GUITAR", "PLANET", "SALMON", "TURTLE", "VIOLIN", "WALNUT", "ZEBRA"]
@@ -53,7 +55,8 @@ def _ensure_font(log=print) -> str:
                 _FAMILY["name"] = fams[0]
     f = QFont(_FAMILY["name"]) if _FAMILY["name"] else QFont()
     ok = all(QFontMetrics(f).inFont(ch) for ch in "AZ09")
-    log(f"字体：{f.family() or '(默认)'}  拉丁字形={'有' if ok else '缺失！合成图会是方框，结果无效'}")
+    log(tr("clicheck.font_latin_glyphs_present" if ok else "clicheck.font_latin_glyphs_missing_synthetic").format(
+        family=f.family() or tr("clicheck.default")))
     return f.family()
 
 
@@ -121,11 +124,12 @@ def run_kind(kind, timeout, log):
     if app.hooks:                       # 不和正在运行的说的道理抢快捷键
         app.hooks.stop()
     infos = agents.REGISTRY.wait(90)
-    log(f"\n=== {kind}-cli ===  App 构造 {startup:.2f}s（检测在后台），检测完成={agents.REGISTRY.done}")
+    log(tr("clicheck.cli_app_constructed_s_detection").format(
+        kind=kind, startup=startup, done=agents.REGISTRY.done))
     for k, i in infos.items():
-        log(f"  检测 {k}: {i.label()}  path={i.path or '-'}")
+        log(tr("clicheck.detected_path").format(kind=k, label=i.label(), path=i.path or '-'))
     app.settings.provider = "auto"
-    log(f"  无 Key 时自动选择：{app.settings.effective_provider}")
+    log(tr("clicheck.auto_selected_without_a_key").format(provider=app.settings.effective_provider))
     app.settings.provider = f"{kind}-cli"
     app.settings.cli_timeout = timeout
     c = app.canvas
@@ -134,11 +138,13 @@ def run_kind(kind, timeout, log):
         r = {"kind": kind, "item": item, "ok": bool(ok), "secs": round(dt, 1), "expect": expect,
              "answer": (answer or "").strip().replace("\n", " ")[:200]}
         res.append(r)
-        log(f"  [{'PASS' if ok else 'FAIL'}] {item:6s} {dt:5.1f}s  期望={expect}  回答={r['answer']!r}")
+        log(tr("clicheck.s_expected_answer").format(
+            result='PASS' if ok else 'FAIL', item=item, secs=dt, expect=expect, answer=r['answer']))
 
     try:
         if not infos.get(kind) or not infos[kind].usable:
-            record("检测", False, 0, infos[kind].label() if infos.get(kind) else "无结果", "已安装且已登录")
+            record(tr("clicheck.detection"), False, 0, infos[kind].label() if infos.get(kind) else tr("clicheck.no_result"),
+                   tr("clicheck.installed_and_signed_in"))
             return res
 
         # 1 截图
@@ -149,8 +155,8 @@ def run_kind(kind, timeout, log):
         c.start_carry(cap.id)
         c.drop_carry(QPointF(0, 0))
         t = time.monotonic()
-        n = _ask(app, "图里用大号深蓝色字写着一个 6 位代码。只回答这个代码本身。", timeout)
-        record("截图", n.status == DONE and cd in _norm(n.answer), time.monotonic() - t, n.answer, cd)
+        n = _ask(app, tr("clicheck.6_character_code_written_large"), timeout)
+        record(tr("clicheck.screenshot"), n.status == DONE and cd in _norm(n.answer), time.monotonic() - t, n.answer, cd)
 
         # 2 圈画
         words = random.sample(WORDS, 5)
@@ -170,10 +176,10 @@ def run_kind(kind, timeout, log):
         pts = [[cx + rx * math.cos(a / 40 * 2 * math.pi), cy + ry * math.sin(a / 40 * 2 * math.pi)] for a in range(41)]
         node.attachments[0].strokes.append(Stroke("#ff3b30", 5, pts))
         t = time.monotonic()
-        n = _ask(app, "图中有一个单词被红色圆圈圈住了。只回答被圈住的那个单词。", timeout)
+        n = _ask(app, tr("clicheck.one_word_image_circled_red"), timeout)
         others = [w for i, w in enumerate(words) if i != target]
         ok = n.status == DONE and words[target] in _norm(n.answer) and not any(w in _norm(n.answer) for w in others)
-        record("圈画", ok, time.monotonic() - t, n.answer, words[target])
+        record(tr("clicheck.annotate"), ok, time.monotonic() - t, n.answer, words[target])
 
         # 3 录屏：真实 Recorder，合成帧每秒换一个词
         seq = random.sample(WORDS, 4)
@@ -197,11 +203,12 @@ def run_kind(kind, timeout, log):
         c.drop_carry(QPointF(0, 4000))
         vcap = app.store.captures[app.store.nodes[c.selected_id].attachments[0].capture_id]
         t = time.monotonic()
-        n = _ask(app, "这是一段屏幕录像。画面中央的大号单词随时间变化。按出现的先后顺序列出这些单词，用空格分隔，只输出单词。",
+        n = _ask(app, tr("clicheck.screen_recording_large_word_center"),
                  timeout)
         order = list(dict.fromkeys(re.findall("|".join(seq), (n.answer or "").upper())))
-        record("录屏", n.status == DONE and order == seq, time.monotonic() - t, n.answer,
-               " ".join(seq) + f"（{vcap.kind}，{len(vcap.frame_times)} 帧，送 ≤8 代表帧）")
+        record(tr("app.record_screen"), n.status == DONE and order == seq, time.monotonic() - t, n.answer,
+               tr("clicheck.frames_8_representative_frames_sent").format(
+                   words=" ".join(seq), kind=vcap.kind, frames=len(vcap.frame_times)))
 
         # 4 划线 + 5 历史解释
         fake = "".join(random.choice("BDFGKLMPRSTVZ") + random.choice("AEIOU") for _ in range(3)).upper() + "X"
@@ -216,8 +223,9 @@ def run_kind(kind, timeout, log):
         _wait(lambda: ov.gloss.status in ("done", "error", "cancelled"), timeout)
         terms = [x.text for x in ov.gloss.terms]
         hit = any(fake in _norm(x) for x in terms)
-        record("划线", ov.gloss.status == "done" and hit, time.monotonic() - t,
-               f"{ov.gloss.status} {ov.gloss.error or ''} {len(terms)} 个词：{terms[:10]}", fake)
+        record(tr("clicheck.underline"), ov.gloss.status == "done" and hit, time.monotonic() - t,
+               tr("clicheck.terms").format(status=ov.gloss.status, error=ov.gloss.error or "", n=len(terms),
+                                           terms=terms[:10]), fake)
         gid, cid = ov.gloss.id, ov.capture_id
         ov.close()
         app.open_gloss_view(cid, gid)
@@ -233,15 +241,16 @@ def run_kind(kind, timeout, log):
         _wait(lambda: bool(tm.detail), timeout)
         ans = tm.detail or ""
         ok = (color_zh in ans or color_en in ans.lower()) and ("果" in ans or "fruit" in ans.lower())
-        record("历史解释", ok, time.monotonic() - t, ans or "（失败或超时）", f"{fake} = {color_zh}色水果")
+        record(tr("clicheck.history_explain"), ok, time.monotonic() - t, ans or tr("clicheck.failed_or_timed_out"),
+               tr("clicheck.a_fruit").format(fake=fake, color=color_zh))
         ov2.close()
-        res.append({"kind": kind, "item": "无隐式节点", "ok": len(app.store.nodes) == 3,
-                    "answer": f"节点数 {len(app.store.nodes)}"})
+        res.append({"kind": kind, "item": tr("clicheck.no_implicit_nodes"), "ok": len(app.store.nodes) == 3,
+                    "answer": tr("clicheck.nodes").format(n=len(app.store.nodes))})
 
         # 6 停止回答：真实 CLI 进程（树）被杀掉
         from .store import ERROR
         c.select(n.id)
-        c.composer.edit.setPlainText("请写一篇 1500 字左右的说明文，介绍图里这些单词各自代表的事物。")
+        c.composer.edit.setPlainText(tr("clicheck.write_1500_character_explanatory_essay"))
         QTest.keyClick(c.composer.edit, Qt.Key_Return)
         kid = app.store.children(n.id)[-1]
         _wait(lambda: bool(agents._RUNNING), 30)
@@ -250,11 +259,12 @@ def run_kind(kind, timeout, log):
         t = time.monotonic()
         c.stop_answer(kid.id)
         gone = _wait(lambda: not agents._RUNNING and all(p.poll() is not None for p in procs), 10)
-        record("停止回答", bool(procs) and gone and kid.status == ERROR, time.monotonic() - t,
-               f"进程 {[p.pid for p in procs]} 已结束={gone} 节点={kid.status}", "CLI 进程在 10s 内结束")
+        record(tr("canvas.stop_answering"), bool(procs) and gone and kid.status == ERROR, time.monotonic() - t,
+               tr("clicheck.processes_ended_node").format(pids=[p.pid for p in procs], gone=gone, status=kid.status),
+               tr("clicheck.cli_process_ends_within_10s"))
     except Exception as e:  # 透明报告，不吞错
         import traceback
-        record("异常", False, 0, traceback.format_exc(limit=4), str(e))
+        record(tr("btwcheck.exception"), False, 0, traceback.format_exc(limit=4), str(e))
     finally:
         for w in (app.gloss_overlay, c):
             if w is not None:
@@ -288,8 +298,9 @@ def run(which="both", out_path="", timeout=None) -> int:
         print(s, flush=True)
         lines.append(s)
 
-    log(f"ShuoDeDaoLi {__version__} cli-check · {sys.platform} · frozen={getattr(sys, 'frozen', False)} · "
-        f"PATH 条目 {len(os.environ.get('PATH', '').split(os.pathsep))}")
+    log(tr("clicheck.shuodedaoli_cli_check_frozen_path").format(
+        version=__version__, platform=sys.platform, frozen=getattr(sys, 'frozen', False),
+        path_entries=len(os.environ.get('PATH', '').split(os.pathsep))))
     _ensure_font(log)
     before = _leftovers()
     allres = []
@@ -297,7 +308,8 @@ def run(which="both", out_path="", timeout=None) -> int:
         allres += run_kind(kind, timeout, log)
     from . import agents
     left = [d for d in _leftovers() if d not in before]
-    log(f"\n临时目录残留：{left or '无'}；仍在运行的 CLI 子进程：{len(agents._RUNNING)}")
+    log(tr("clicheck.leftover_temp_dirs_cli_subprocesses").format(
+        left=left or tr("btwcheck.none"), n=len(agents._RUNNING)))
     bad = [r for r in allres if not r["ok"]]
     log("RESULT: " + ("ALL OK" if not bad and not left else f"FAILED {len(bad)}: "
                       + ", ".join(f"{r['kind']}/{r['item']}" for r in bad)))

@@ -19,6 +19,7 @@ from PySide6.QtGui import QColor, QImage, QPainter, QPen, QRegion
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QWidget
 
 from . import theme
+from .i18n import tr
 from .icons import IconButton
 from .qtutil import PANEL_CSS, image_png
 from .video import AviWriter, signature_diff
@@ -83,20 +84,20 @@ class ControlBar(QWidget):
         h.setSpacing(6)
         self.max_seconds = max_seconds
         self.setObjectName("sdd-record-bar")
-        self.setAccessibleName("录屏控制条")
+        self.setAccessibleName(tr("recorder.recording_controls"))
         self.dot = QLabel()
         self.dot.setFixedSize(10, 10)
-        self.dot.setAccessibleName("正在录制")
+        self.dot.setAccessibleName(tr("recorder.recording"))
         self.time = QLabel()
         self.time.setObjectName("sdd-record-time")
         self.time.setTextFormat(Qt.RichText)
         self.time.setStyleSheet("font-family: Consolas, 'DejaVu Sans Mono', monospace; font-size: 13px;")
-        self.time.setToolTip(f"最长 {max_seconds // 60}:{max_seconds % 60:02d}，到时自动完成")
+        self.time.setToolTip(tr("recorder.up_to_finishes_automatically").format(m=max_seconds // 60, s=max_seconds % 60))
         self.set_elapsed(0)
         self.time.setMinimumWidth(self.time.sizeHint().width() + 4)
-        self.b_done = IconButton("sdd-record-done", "stop", "完成录屏", "放到画布上", hotkey,
-                                 text="完成", primary=True, size=28, icon_px=14)
-        self.b_cancel = IconButton("sdd-record-cancel", "trash", "取消录屏", "丢弃，不保存", size=28, icon_px=16)
+        self.b_done = IconButton("sdd-record-done", "stop", tr("app.finish_recording"), tr("recorder.put_on_canvas"), hotkey,
+                                 text=tr("recorder.finish"), primary=True, size=28, icon_px=14)
+        self.b_cancel = IconButton("sdd-record-cancel", "trash", tr("recorder.cancel_recording"), tr("recorder.discard_without_saving"), size=28, icon_px=16)
         h.addWidget(self.dot, 0, Qt.AlignVCenter)
         h.addSpacing(2)
         for w in (self.time, self.b_done, self.b_cancel):
@@ -246,7 +247,7 @@ class Recorder(QObject):
             if self.writer is not None:
                 self.writer.abort()
             self.state = "failed"
-            self.failed.emit(self.error or "没有录到任何画面")
+            self.failed.emit(self.error or tr("recorder.nothing_was_recorded"))
             return
         span = self.frame_times[-1] - self.frame_times[0]
         real_fps = (n - 1) / span if n > 1 and span > 0 else self.fps

@@ -6,6 +6,7 @@ from PySide6.QtGui import QColor, QCursor, QFont, QImage, QPainter, QPen
 from PySide6.QtWidgets import QWidget
 
 from . import theme
+from .i18n import tr
 from .icons import draw_icon
 from .qtutil import ACCENT, crop_logical, grab_screen, screen_at_cursor
 from .winhooks import exclude_from_capture, force_foreground
@@ -19,12 +20,13 @@ class RegionSelector(QWidget):
     selected = Signal(QImage, QRect, object, object)
     cancelled = Signal()
 
-    def __init__(self, hint: str = "拖动框选 · 单击=整屏 · Esc 取消", external: bool = False, start=None,
+    def __init__(self, hint: str = "", external: bool = False, start=None,
                  mode: str = "capture"):
+        hint = hint or tr("capture.drag_select_click_whole_screen")
         super().__init__(None, Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
         self.setAttribute(Qt.WA_DeleteOnClose)
         self.setObjectName(f"sdd-selector-{mode}")
-        self.setAccessibleName({"capture": "截图框选", "record": "录屏框选", "gloss": "划线框选"}.get(mode, "框选"))
+        self.setAccessibleName({"capture": tr("capture.screenshot_region_selection"), "record": tr("capture.recording_region_selection"), "gloss": tr("capture.underline_region_selection")}.get(mode, tr("capture.region_selection")))
         self.mode = mode if mode in MODES else "capture"
         self.screen_ = screen_at_cursor()
         self.frozen = grab_screen(self.screen_)

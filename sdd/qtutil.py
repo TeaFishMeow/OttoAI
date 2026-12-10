@@ -10,6 +10,7 @@ from PySide6.QtGui import (QColor, QCursor, QGuiApplication, QIcon, QImage, QPai
                            QPen, QPixmap)
 
 from . import theme
+from .i18n import tr
 
 # 颜色与样式统一来自 theme.py（保留旧名字，供已有代码导入）
 ACCENT = theme.ACCENT           # 动作/圈画/选中
@@ -190,10 +191,10 @@ def attachment_images(store, att, max_video_frames: int = 8, max_side=1568):
             draw_strokes(p, att.strokes, 1.0, frame=i)
             p.end()
         t = frame_time(cap.frame_times, i, cap.fps)
-        label = f"帧 {j + 1}/{len(idxs)} · t={t:.1f}s"
+        label = tr("qtutil.frame_t_s").format(j=j + 1, total=len(idxs), t=f"{t:.1f}")
         if j == 0:
-            label = (f"【录屏】时长 {cap.duration:.1f} 秒，共 {n} 帧；以下按时间顺序给出 {len(idxs)} 个代表帧"
-                     f"（首末帧、画面变化最大处、用户圈画处）。\n" + label)
+            label = (tr("qtutil.recording_s_long_frames_representative").format(
+                         duration=f"{cap.duration:.1f}", n=n, shown=len(idxs)) + label)
         out.append(ChatImage(image_png(_fit(img, max_side)), label))
     return out
 

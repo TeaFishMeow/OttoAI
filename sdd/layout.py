@@ -14,6 +14,7 @@ from __future__ import annotations
 from typing import Optional
 
 from .store import DONE, DRAFT, ERROR, PENDING, STREAMING, Node, Store
+from .i18n import tr
 
 
 def resolve_mode(store: Store, node: Node, active_id: Optional[str]) -> str:
@@ -544,7 +545,7 @@ def build_context(store: Store, node_id: str, max_images: int = 4):
         if n.id != node_id and n.status == DONE and n.answer:
             turns.append(("assistant", n.answer, []))
         elif n.id != node_id and n.status == ERROR:
-            turns.append(("assistant", n.answer or "（上次回答失败）", []))
+            turns.append(("assistant", n.answer or tr("layout.the_previous_answer_failed"), []))
     # 裁剪图片：从后往前计数
     budget = max_images
     out = []
@@ -556,6 +557,6 @@ def build_context(store: Store, node_id: str, max_images: int = 4):
                 budget -= 1
         dropped = len(atts) - len(keep)
         if dropped:
-            text = f"[此前附有 {dropped} 张截图，已省略]\n" + text
+            text = tr("layout.screenshots_attached_earlier_omitted").format(n=dropped) + text
         out.insert(0, (role, text, keep))
     return out

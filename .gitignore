@@ -7,6 +7,7 @@ release-notes.md
 __pycache__/
 *.pyc
 .pytest_cache/
+shell.nix
 
 # Local profiles, credentials, test output and release binaries
 .env

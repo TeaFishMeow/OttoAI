@@ -15,6 +15,7 @@ import re
 import unicodedata
 from dataclasses import dataclass, field
 from functools import lru_cache
+from .i18n import tr
 
 from .agentscreen import echo_key, norm
 
@@ -78,28 +79,29 @@ def tool_title(name: str, args) -> str:
             else " ".join(str(x) for x in cmd)
     if cmd and low in ("bash", "shell", "exec_command", "local_shell", "local_shell_call", "powershell",
                        "container.exec", "shell_command"):
-        return "运行 " + _one_line(cmd, 100)
+        return tr("transcripts.run").format(cmd=_one_line(cmd, 100))
     path = a.get("file_path") or a.get("path") or a.get("notebook_path")
     if low in ("read",) and path:
-        return "读 " + base(path)
+        return tr("transcripts.read").format(file=base(path))
     if low in ("edit", "multiedit", "write", "notebookedit") and path:
-        return ("写 " if low == "write" else "改 ") + base(path)
+        return (tr("transcripts.write") if low == "write" else tr("transcripts.edit_2")).format(file=base(path))
     if low in ("apply_patch",):
         files = re.findall(r"\*\*\* (?:Update|Add|Delete) File: (.+)", str(a.get("input") or args or ""))
-        return "改 " + (", ".join(base(f) for f in files[:3]) if files else "文件")
+        return tr("transcripts.edit").format(files=", ".join(base(f) for f in files[:3])) if files \
+            else tr("transcripts.edit_file")
     if low in ("grep", "glob", "search") and (a.get("pattern") or a.get("query")):
-        return "找 " + _one_line(a.get("pattern") or a.get("query"), 80)
+        return tr("transcripts.find").format(pattern=_one_line(a.get("pattern") or a.get("query"), 80))
     if low in ("task", "agent"):
-        return "子 Agent：" + _one_line(a.get("description") or a.get("prompt") or "", 80)
+        return tr("transcripts.sub_agent").format(what=_one_line(a.get("description") or a.get("prompt") or "", 80))
     if low in ("webfetch", "web_fetch"):
-        return "打开 " + _one_line(a.get("url", ""), 80)
+        return tr("transcripts.open").format(url=_one_line(a.get("url", ""), 80))
     if low in ("websearch", "web_search"):
-        return "搜索 " + _one_line(a.get("query", ""), 80)
+        return tr("transcripts.search").format(query=_one_line(a.get("query", ""), 80))
     if low in ("todowrite", "update_plan"):
-        return "更新计划"
+        return tr("transcripts.update_plan")
     if cmd:
         return f"{name} " + _one_line(cmd, 90)
-    return name or "工具"
+    return name or tr("transcripts.tool")
 
 
 def _add_step(turn, kind: str, title: str):

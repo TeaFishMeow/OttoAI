@@ -18,11 +18,13 @@ import weakref
 
 from PySide6.QtGui import QColor
 
+from .i18n import tr
+
 # ---- 主题定义 ----------------------------------------------------------------------------
 # 每个值都是 CSS 能直接用的颜色串；rgba 用 (r, g, b, a) 元组。
 THEMES = {
     "ink": {
-        "label": "夜墨（深色）", "dark": True,
+        "label": "theme.ink_dark", "dark": True,
         "accent": "#ff5a36", "accent_hover": "#ff7556", "gloss": "#ffb020", "focus": "#8ab4ff",
         "ink": "#e9ecf2", "muted": "#9aa3b2", "danger": "#ff4d4d", "ok": "#3ecf8e", "on_accent": "#ffffff",
         "surface": (26, 29, 38, 242), "surface_solid": "#1a1d26", "menu_edge": "#3a3f4c",
@@ -32,7 +34,7 @@ THEMES = {
         "code": "#2b2f3a", "err_text": "#ffb4a8", "hint": (233, 236, 242, 170),
     },
     "paper": {
-        "label": "纸白（浅色）", "dark": False,
+        "label": "theme.paper_light", "dark": False,
         "accent": "#e2462a", "accent_hover": "#f0603f", "gloss": "#b86e00", "focus": "#2563eb",
         "ink": "#1d2230", "muted": "#5b6474", "danger": "#d42b2b", "ok": "#178a57", "on_accent": "#ffffff",
         "surface": (250, 249, 246, 246), "surface_solid": "#faf9f6", "menu_edge": "#d3d6dd",
@@ -42,7 +44,7 @@ THEMES = {
         "code": "#eef0f4", "err_text": "#b3261e", "hint": (29, 34, 48, 190),
     },
     "deep": {
-        "label": "深海（蓝绿）", "dark": True,
+        "label": "theme.deep_sea_teal", "dark": True,
         "accent": "#22c3a6", "accent_hover": "#3fd8bc", "gloss": "#ffc145", "focus": "#c9a7ff",
         "ink": "#e3eef2", "muted": "#8ea6b0", "danger": "#ff5d6c", "ok": "#5fe39b", "on_accent": "#06231e",
         "surface": (14, 30, 40, 244), "surface_solid": "#0e1e28", "menu_edge": "#264150",
@@ -52,7 +54,7 @@ THEMES = {
         "code": "#183746", "err_text": "#ffb3bb", "hint": (227, 238, 242, 170),
     },
     "contrast": {
-        "label": "高对比", "dark": True,
+        "label": "theme.high_contrast", "dark": True,
         "accent": "#ffd400", "accent_hover": "#ffe24d", "gloss": "#00e5ff", "focus": "#ff5cf0",
         "ink": "#ffffff", "muted": "#d0d0d0", "danger": "#ff5050", "ok": "#4dff88", "on_accent": "#000000",
         "surface": (0, 0, 0, 250), "surface_solid": "#000000", "menu_edge": "#ffffff",
@@ -71,7 +73,7 @@ def names() -> list:
 
 
 def label(name: str) -> str:
-    return THEMES.get(name, THEMES[DEFAULT])["label"]
+    return tr(THEMES.get(name, THEMES[DEFAULT])["label"])
 
 
 def _rgba(t) -> str:
@@ -394,7 +396,7 @@ class Dialog(QDialog):
 
     def make_close_button(self):
         from .icons import IconButton
-        b = IconButton(f"{self.objectName() or 'sdd-dialog'}-close", "close", "关闭", shortcut="Esc",
+        b = IconButton(f"{self.objectName() or 'sdd-dialog'}-close", "close", tr("theme.close"), shortcut="Esc",
                        size=28, icon_px=14)
         b.setFocusPolicy(Qt.NoFocus)          # Esc 就能关；Tab 从内容开始
         b.clicked.connect(self.reject)

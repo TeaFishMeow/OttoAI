@@ -501,19 +501,30 @@ def test_stop_answer_kills_cli(qapp, home, fake, monkeypatch):
         app.tray.hide()
 
 
-def test_cli_check_entrypoint_with_fake_cli(tmp_path, fake):
-    """python -m sdd --cli-check codex：入口、检测、报告都打通；假 CLI 答不出代码，必须如实报 FAILED。"""
+def _cli_check_report(tmp_path, fake, lang_env):
     import subprocess
     root = os.path.dirname(HERE)
     env = {**os.environ, **fake["env"], "SDD_HOME": str(tmp_path / "h"), "QT_QPA_PLATFORM": "offscreen",
-           "SDD_CLICHECK_TIMEOUT": "20"}
+           "SDD_CLICHECK_TIMEOUT": "20", **lang_env}
     env.pop("SDD_NO_CLI_DETECT", None)
     r = subprocess.run([sys.executable, "-m", "sdd", "--cli-check", "codex"], cwd=root, env=env,
                        capture_output=True, text=True, timeout=240)
-    report = (tmp_path / "h" / "clicheck.txt").read_text(encoding="utf-8")
+    return r, (tmp_path / "h" / "clicheck.txt").read_text(encoding="utf-8")
+
+
+def test_cli_check_entrypoint_with_fake_cli(tmp_path, fake):
+    """python -m sdd --cli-check codex：入口、检测、报告都打通；假 CLI 答不出代码，必须如实报 FAILED。
+    界面语言跟随系统 locale，所以这里显式钉成中文（C.UTF-8 不是 en*），断言才是确定的。"""
+    r, report = _cli_check_report(tmp_path, fake, {"LANG": "C.UTF-8", "LC_ALL": "C.UTF-8"})
     assert "Codex CLI 0.999.0：已登录" in report
     assert "[FAIL] 截图" in report and "RESULT: FAILED" in report and r.returncode == 1   # 不冒充成功
     assert "临时目录残留：无" in report
+
+
+def test_cli_check_entrypoint_labels_in_english_locale(tmp_path, fake):
+    """同一个子进程，在英文 locale 下同一状态渲染成英文：证明 label 真的本地化了。"""
+    _r, report = _cli_check_report(tmp_path, fake, {"LANG": "en_US.UTF-8", "LC_ALL": "en_US.UTF-8"})
+    assert "Codex CLI 0.999.0: signed in" in report
 
 
 def test_closing_gloss_cancels_explain(qapp, home, fake, monkeypatch):

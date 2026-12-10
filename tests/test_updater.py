@@ -12,6 +12,22 @@ from sdd import updater
 from sdd.store import DRAFT, PENDING, Store
 
 
+@pytest.fixture(autouse=True)
+def chinese_messages():
+    """Messages are localized at runtime: assert against the Chinese catalog, then restore the language."""
+    from sdd import i18n
+    before = i18n.language()
+    i18n.set_language("zh")
+    yield
+    i18n.set_language(before)
+
+
+def catalog_text(key: str) -> str:
+    """The Chinese text of a catalog key (what a user sees with the default Chinese UI)."""
+    from sdd import i18n
+    return i18n.catalog("zh")[key]
+
+
 def test_version_order():
     assert updater.is_newer("v0.8.1", "0.8.0")
     assert updater.is_newer("0.10.0", "0.9.9")
@@ -103,11 +119,14 @@ def test_signature_rules():
     def sig(table):
         return lambda p: table[p]
     assert updater.check_signature("new", "cur", sig({"cur": ("Valid", "CN=A"), "new": ("Valid", "CN=A")})) == ""
-    assert "不一致" in updater.check_signature("new", "cur", sig({"cur": ("Valid", "CN=A"), "new": ("Valid", "CN=B")}))
-    assert "无效" in updater.check_signature("new", "cur", sig({"cur": ("Valid", "CN=A"), "new": ("NotSigned", "")}))
+    assert updater.check_signature("new", "cur", sig({"cur": ("Valid", "CN=A"), "new": ("Valid", "CN=B")})) == (
+        catalog_text("updater.new_version_signed_different_signer").format(subject="CN=B"))
+    assert updater.check_signature("new", "cur", sig({"cur": ("Valid", "CN=A"), "new": ("NotSigned", "")})) == (
+        catalog_text("updater.new_version_s_signature_invalid").format(status="NotSigned"))
     assert updater.check_signature("new", "cur", sig({"cur": ("NotSigned", ""), "new": ("NotSigned", "")})) == ""
-    assert "无效" in updater.check_signature("new", "cur", sig({"cur": ("NotSigned", ""),
-                                                                 "new": ("HashMismatch", "CN=A")}))
+    assert updater.check_signature("new", "cur", sig({"cur": ("NotSigned", ""),
+                                                      "new": ("HashMismatch", "CN=A")})) == (
+        catalog_text("updater.new_version_s_signature_invalid").format(status="HashMismatch"))
 
 
 class _Files:
@@ -182,7 +201,7 @@ def test_prepare_portable_extracts_next_to_current(tmp_path, files):
     assert os.path.isdir(os.path.join(os.path.dirname(p.path), "_internal"))
     assert open(p.path, "rb").read() == b"new exe"
     assert open(cur, "rb").read() == b"old exe"                     # 旧目录原样保留
-    assert any("正在下载" in s for s in seen)
+    assert any(s.startswith(catalog_text("updater.downloading").format(version=rel.version)) for s in seen)
     assert not os.path.exists(os.path.join(str(tmp_path / "work"), "OttoAI-0.9.0-windows-x64.zip"))
 
 
@@ -190,7 +209,7 @@ def test_prepare_rejects_bad_checksum(tmp_path, files):
     rel = _serve_release(files, _portable_zip(), "OttoAI-0.9.0-windows-x64.zip",
                          sums_override="0" * 64 + "  OttoAI-0.9.0-windows-x64.zip\n")
     cur = _current(tmp_path)
-    with pytest.raises(updater.UpdateError, match="校验"):
+    with pytest.raises(updater.UpdateError, match=catalog_text("updater.downloaded_file_match_published_checksum")):
         updater.prepare(rel, "portable", cur, workdir=str(tmp_path / "work"), sig=lambda p: ("NotSigned", ""))
     assert sorted(os.listdir(tmp_path / "apps")) == ["ShuoDeDaoLi"]   # 没留下半成品
 
@@ -202,7 +221,7 @@ def test_prepare_rejects_zip_slip(tmp_path, files):
         z.writestr("../evil.txt", b"x")
     rel = _serve_release(files, buf.getvalue(), "OttoAI-0.9.0-windows-x64.zip")
     cur = _current(tmp_path)
-    with pytest.raises(updater.UpdateError, match="不安全"):
+    with pytest.raises(updater.UpdateError, match="压缩包里有不安全的路径："):
         updater.prepare(rel, "portable", cur, workdir=str(tmp_path / "work"), sig=lambda p: ("NotSigned", ""))
     assert not (tmp_path / "evil.txt").exists() and not (tmp_path / "apps" / "evil.txt").exists()
 
@@ -215,7 +234,7 @@ def test_prepare_installer_checks_signer(tmp_path, files):
 
     def sig(path):
         return ("Valid", "CN=OttoAI") if path == cur else ("Valid", "CN=Someone Else")
-    with pytest.raises(updater.UpdateError, match="不一致"):
+    with pytest.raises(updater.UpdateError, match="新版签名者与当前版本不一致："):
         updater.prepare(rel, "installer", cur, workdir=work, sig=sig)
     assert not os.path.exists(os.path.join(work, name))
     p = updater.prepare(rel, "installer", cur, workdir=work, sig=lambda path: ("Valid", "CN=OttoAI"))
@@ -250,26 +269,26 @@ def test_blockers(tmp_path):
     assert updater.blockers(st, sm) == []
 
     ses.state = "busy"
-    assert any("Agent" in b for b in updater.blockers(st, sm))
+    assert catalog_text("updater.the_agent_is_answering") in updater.blockers(st, sm)
     ses.state = "idle"
     sm._turns["ses_1"] = object()
-    assert any("Agent" in b for b in updater.blockers(st, sm))
+    assert catalog_text("updater.the_agent_is_answering") in updater.blockers(st, sm)
     sm._turns.clear()
 
     q = st.add_node(head.id, prompt="下一条", session_id=ses.id)
     q.status, q.meta["queue"] = DRAFT, {"at": 0}
-    assert any("排队" in b for b in updater.blockers(st, sm))
+    assert catalog_text("updater.queued_messages_remaining").format(n=1) in updater.blockers(st, sm)
     st.unlink(q.id)
     assert updater.blockers(st, sm) == []
 
     n = st.add_node(None, prompt="普通提问")
     n.status = PENDING
-    assert any("回答" in b for b in updater.blockers(st, sm))
+    assert catalog_text("updater.answer_still_progress") in updater.blockers(st, sm)
     n.status = "done"
 
     class Rec:
         state = "recording"
-    assert updater.blockers(st, sm, Rec()) == ["正在录屏"]
+    assert updater.blockers(st, sm, Rec()) == [catalog_text("updater.recording_the_screen")]
 
 
 def test_blockers_ignore_orphan_session_turn(tmp_path):

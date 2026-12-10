@@ -16,9 +16,9 @@ from .capture import RegionSelector
 from .config import data_dir, load_settings, save_settings
 from .gloss import GlossOverlay
 from .icons import icon
+from .i18n import tr
 from .qtutil import STYLE, app_icon, image_png
 from PySide6.QtGui import QColor
-
 # 托盘菜单是系统原生样式（Windows 上通常是浅色），图标用中性深灰，深浅背景都看得清
 MENU_INK = QColor("#5b6270")
 from .recorder import Recorder
@@ -101,8 +101,8 @@ class App(QObject):
                                 self.bridge.hotkey.emit, self.bridge.mid.emit, s.middle_drag)
         self.hooks.start()
         if self.hooks.failed:
-            QTimer.singleShot(1200, lambda: self.notify("快捷键不可用", "\n".join(self.hooks.failed)
-                                                        + "\n可在设置里更换。"))
+            QTimer.singleShot(1200, lambda: self.notify(tr("app.shortcuts_unavailable"), "\n".join(self.hooks.failed)
+                                                        + tr("app.you_change_them_settings")))
 
     def on_hotkey(self, name):
         {"capture": self.start_capture, "canvas": self.canvas.toggle, "gloss": self.start_gloss,
@@ -137,7 +137,7 @@ class App(QObject):
         if ev == "start":
             if self.selector is not None:
                 return
-            self._open_selector(self._on_capture_selected, "截图提问", external=True,
+            self._open_selector(self._on_capture_selected, tr("app.ask_with_screenshot"), external=True,
                                 start=physical_to_logical(x, y))
         elif ev == "end" and self.selector is not None and self.selector.external:
             self.selector.finish_external()
@@ -152,7 +152,7 @@ class App(QObject):
         self.selector.show()
 
     def start_capture(self):
-        self._open_selector(self._on_capture_selected, "截图提问")
+        self._open_selector(self._on_capture_selected, tr("app.ask_with_screenshot"))
 
     def _on_capture_selected(self, img, rect, frozen, screen):
         cap = self.store.add_capture_png(image_png(img), img.width(), img.height(),
@@ -165,7 +165,7 @@ class App(QObject):
         if self.recorder is not None and self.recorder.state == "recording":
             self.recorder.stop()
             return
-        self._open_selector(self._on_record_selected, "录屏", mode="record")
+        self._open_selector(self._on_record_selected, tr("app.record_screen"), mode="record")
 
     def _on_record_selected(self, img, rect, frozen, screen, grab_fn=None, show_chrome=True):
         s = self.settings
@@ -174,7 +174,7 @@ class App(QObject):
         self.recorder = rec
         rec.finished.connect(self._on_record_finished)
         rec.cancelled.connect(lambda: setattr(self, "recorder", None))
-        rec.failed.connect(lambda msg: (setattr(self, "recorder", None), self.notify("录屏失败", msg)))
+        rec.failed.connect(lambda msg: (setattr(self, "recorder", None), self.notify(tr("app.recording_failed"), msg)))
         self._update_record_action()
         rec.start()
         return rec
@@ -187,13 +187,13 @@ class App(QObject):
     def _update_record_action(self):
         if hasattr(self, "act_rec"):
             rec = self.recorder is not None and self.recorder.state == "recording"
-            self.act_rec.setText(("完成录屏" if rec else "录屏") + f"\t{self.settings.hotkey_record}")
+            self.act_rec.setText((tr("app.finish_recording") if rec else tr("app.record_screen")) + f"\t{self.settings.hotkey_record}")
 
     # ------------------------------------------------------------ 划线
     def start_gloss(self):
         if self.gloss_overlay is not None:
             self.gloss_overlay.close()
-        self._open_selector(self._on_gloss_selected, "划线读屏", mode="gloss")
+        self._open_selector(self._on_gloss_selected, tr("app.read_screen"), mode="gloss")
 
     def _on_gloss_selected(self, img, rect, frozen, screen):
         cap = self.store.add_capture_png(image_png(img), img.width(), img.height(),
@@ -235,7 +235,7 @@ class App(QObject):
     # ------------------------------------------------------------ 托盘
     def _make_tray(self, first=True):
         self.tray = QSystemTrayIcon(app_icon(), self)
-        self.tray.setToolTip(f"说的道理 {__version__}")
+        self.tray.setToolTip(f"{APP_NAME} {__version__}")
         m = QMenu()
         s = self.settings
         # 升级：有新版时才出现在最上面
@@ -243,36 +243,36 @@ class App(QObject):
         f = self.act_update.font()
         f.setBold(True)
         self.act_update.setFont(f)
-        self.act_update_now = m.addAction("现在就升级（不再等待）", self.updates.install_now)
-        self.act_update_cancel = m.addAction("取消升级", self.updates.cancel)
+        self.act_update_now = m.addAction(tr("app.upgrade_now_stop_waiting"), self.updates.install_now)
+        self.act_update_cancel = m.addAction(tr("app.cancel_upgrade"), self.updates.cancel)
         self.sep_update = m.addSeparator()
-        m.addAction(icon("capture", MENU_INK), f"截图提问\t{s.hotkey_capture}", self.start_capture)
-        self.act_rec = m.addAction(icon("record", MENU_INK), f"录屏\t{s.hotkey_record}", self.toggle_record)
-        m.addAction(icon("card", MENU_INK), f"打开画布\t{s.hotkey_canvas}", self.canvas.show_canvas)
-        m.addAction(icon("read", MENU_INK), f"划线读屏\t{s.hotkey_gloss}", self.start_gloss)
-        m.addAction(icon("history", MENU_INK), "划线历史", self.show_history)
+        m.addAction(icon("capture", MENU_INK), f"{tr("app.ask_with_screenshot")}\t{s.hotkey_capture}", self.start_capture)
+        self.act_rec = m.addAction(icon("record", MENU_INK), f"{tr("app.record_screen")}\t{s.hotkey_record}", self.toggle_record)
+        m.addAction(icon("card", MENU_INK), f"{tr("app.open_canvas")}\t{s.hotkey_canvas}", self.canvas.show_canvas)
+        m.addAction(icon("read", MENU_INK), f"{tr("app.read_screen")}\t{s.hotkey_gloss}", self.start_gloss)
+        m.addAction(icon("history", MENU_INK), tr("app.underline_history"), self.show_history)
         m.addSeparator()
-        self.act_mid = QAction(icon("mouse", MENU_INK), "中键模式", m, checkable=True,
+        self.act_mid = QAction(icon("mouse", MENU_INK), tr("app.middle_button_mode"), m, checkable=True,
                                checked=s.middle_drag)
         self.act_mid.toggled.connect(self.set_middle_drag)
         m.addAction(self.act_mid)
         if IS_WIN:
-            self.act_auto = QAction("开机自启", m, checkable=True, checked=autostart_enabled())
+            self.act_auto = QAction(tr("app.launch_at_startup"), m, checkable=True, checked=autostart_enabled())
             self.act_auto.toggled.connect(set_autostart)
             m.addAction(self.act_auto)
-        m.addAction(icon("settings", MENU_INK), "设置…", self.open_settings)
-        m.addAction(icon("image", MENU_INK), "打开数据目录", lambda: open_path(self.store.data_dir))
-        about = m.addMenu(f"关于 {__version__}")
-        about.addAction("检查更新", lambda: self.updates.check(True))
-        self.act_update_auto = QAction("自动检查更新", about, checkable=True,
+        m.addAction(icon("settings", MENU_INK), tr("app.settings"), self.open_settings)
+        m.addAction(icon("image", MENU_INK), tr("app.open_data_folder"), lambda: open_path(self.store.data_dir))
+        about = m.addMenu(tr("app.about").format(version=__version__))
+        about.addAction(tr("app.check_for_updates"), lambda: self.updates.check(True))
+        self.act_update_auto = QAction(tr("app.check_for_updates_automatically"), about, checkable=True,
                                        checked=bool(getattr(s, "update_check", True)))
         self.act_update_auto.toggled.connect(self.updates.set_auto)
         about.addAction(self.act_update_auto)
         about.addSeparator()
-        about.addAction("项目主页与源码", lambda: open_url(f"https://github.com/{updater_repo()}"))
-        about.addAction("许可证（GPLv3）与第三方声明", self.open_licenses)
+        about.addAction(tr("app.project_home_and_source_code"), lambda: open_url(f"https://github.com/{updater_repo()}"))
+        about.addAction(tr("app.license_gplv3_third_party_notices"), self.open_licenses)
         m.addSeparator()
-        m.addAction(icon("close", MENU_INK), "退出", self.quit)
+        m.addAction(icon("close", MENU_INK), tr("app.quit"), self.quit)
         self.tray_menu = m
         self.tray.setContextMenu(m)
         self.tray.activated.connect(lambda r: self.canvas.toggle() if r == QSystemTrayIcon.Trigger else None)
@@ -281,9 +281,9 @@ class App(QObject):
         self.tray.show()
         if first:
             if "--updated" in sys.argv:
-                self.notify("说的道理", f"已升级到 {__version__}，画布和会话都在。")
+                self.notify(tr("app.shuodedaoli"), tr("app.upgraded_canvas_sessions_intact").format(version=__version__))
             else:
-                self.notify("说的道理", "已在托盘运行")
+                self.notify(tr("app.shuodedaoli"), tr("app.running_in_the_tray"))
 
     def notify(self, title, msg, kind=""):
         self._last_balloon = kind
@@ -314,9 +314,9 @@ class App(QObject):
         self.act_update_cancel.setVisible(u.state in ("downloading", "waiting"))
         self.sep_update.setVisible(bool(text))
         if u.state in ("downloading", "waiting", "installing"):
-            self.tray.setToolTip(f"说的道理 {__version__} · {text}")
+            self.tray.setToolTip(f"{APP_NAME} {__version__} · {text}")
         else:
-            self.tray.setToolTip(f"说的道理 {__version__}")
+            self.tray.setToolTip(f"{APP_NAME} {__version__}")
 
     def quit_for_update(self, prepared):
         """保存一切，启动安装包 / 新便携版（它们会等本进程退出），然后退出。"""
@@ -326,9 +326,9 @@ class App(QObject):
         try:
             updater.launch(prepared, os.getpid())
         except OSError as e:
-            self.updates.state, self.updates.detail = "failed", f"无法启动新版：{e}"
+            self.updates.state, self.updates.detail = "failed", tr("app.could_start_new_version").format(err=e)
             self.updates.changed.emit()
-            self.notify("升级没有完成", f"无法启动新版：{e}")
+            self.notify(tr("app.upgrade_did_not_finish"), tr("app.could_start_new_version").format(err=e))
             return
         self.quit()
 
@@ -367,6 +367,10 @@ class App(QObject):
             self.canvas.view.bg_dirty()                   # 蒙版不透明度画在背景缓存里
             self.canvas.b_mid.setChecked(self.settings.middle_drag)
             self.start_hooks()
+            # A language change needs a restart: every label was built in the old language.
+            from .i18n import language, resolve
+            if resolve(self.settings.language) != language():
+                self.notify(tr("app.ui_language_saved"), tr("app.takes_effect_after_restart"))
             self._make_tray_labels()
 
     def _make_tray_labels(self):
@@ -477,6 +481,9 @@ def main():
     qapp.setApplicationName(APP_NAME)
     qapp.setWindowIcon(app_icon())
     qapp.setStyleSheet(STYLE)
+    # UI language from settings, applied before any widget is built (auto follows the system locale).
+    from .i18n import set_language
+    set_language(getattr(load_settings(), "language", "auto"))
     from . import diag, motion
     diag.install()                    # 未捕获的异常写进 数据目录\logs\sdd.log（打包版没有控制台）
     if motion.enabled():              # 菜单 / 工具提示 / 下拉框淡入（系统关了动画时保持 Qt 默认）

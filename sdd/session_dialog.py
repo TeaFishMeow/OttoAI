@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (QButtonGroup, QComboBox, QDialog, QFileDialog, QF
                                QWidget)
 
 from . import theme
+from .i18n import tr
 from .icons import icon
 from .qtutil import run_task
 
@@ -26,12 +27,12 @@ def fill_start_combo(combo, rows, existing=False, times=(), query=""):
     combo.clear()
     tokens = query.casefold().split()
     if not tokens:
-        combo.addItem(f"全部{'补入' if existing else '导入'}（{len(rows)} 轮）", 0)
+        combo.addItem(tr("session_dialog.all_turns").format(what=tr("canvas.backfill") if existing else tr("session_dialog.import"), n=len(rows)), 0)
     for i, (prompt, answer) in enumerate(rows):
         if i == 0 and not tokens:
             continue
         stamp = datetime.fromtimestamp(times[i]).strftime("%Y-%m-%d %H:%M") if i < len(times) and times[i] else ""
-        label = f"第 {i + 1} 轮"
+        label = tr("session_dialog.turn").format(n=i + 1)
         if stamp:
             label += f" · {stamp}"
         haystack = f"{label} {prompt} {answer}".casefold()
@@ -40,9 +41,9 @@ def fill_start_combo(combo, rows, existing=False, times=(), query=""):
             combo.addItem(f"{label} · {preview[:42]}{'…' if len(preview) > 42 else ''}", i)
             combo.setItemData(combo.count() - 1, prompt[:700], Qt.ToolTipRole)
     if not tokens:
-        combo.addItem("不导入" + ("" if existing else f"，只从现在开始（跳过已有 {len(rows)} 轮）"), -1)
+        combo.addItem(tr("session_dialog.do_not_import") + ("" if existing else tr("session_dialog.start_now_skip_existing_turns").format(n=len(rows))), -1)
     if not combo.count():
-        combo.addItem("没有匹配的轮次", -1)
+        combo.addItem(tr("session_dialog.no_matching_turns"), -1)
     combo.setCurrentIndex(0)
 
 
@@ -51,11 +52,11 @@ class HistoryStartPicker(QWidget):
         super().__init__(parent)
         self.preview = {}
         self.search = QLineEdit()
-        self.search.setAccessibleName("搜索会话历史")
-        self.search.setPlaceholderText("搜索提问、回答、轮次或时间")
+        self.search.setAccessibleName(tr("session_dialog.search_session_history"))
+        self.search.setPlaceholderText(tr("session_dialog.search_prompts_answers_turns_time"))
         self.search.setClearButtonEnabled(True)
         self.combo = QComboBox()
-        self.combo.setAccessibleName("从哪一轮开始导入")
+        self.combo.setAccessibleName(tr("session_dialog.start_importing_from_which_turn"))
         self.combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -82,7 +83,7 @@ class SessionDialog(theme.Dialog):
         self.s = settings
         self.head = None
         self._task = None
-        self.setWindowTitle("说的道理 · Agent 会话")
+        self.setWindowTitle(tr("session_dialog.shuodedaoli_agent_session"))
         self.setObjectName("sdd-session-dialog")
         theme.styled(self, "dialog", lambda: f"""
 QToolButton[mode="true"], QToolButton[agent="true"] {{ background: transparent; color: {theme.MUTED_HEX};
@@ -92,13 +93,13 @@ QToolButton[mode="true"]:checked, QToolButton[agent="true"]:checked {{ backgroun
 QToolButton[mode="true"]:focus, QToolButton[agent="true"]:focus {{ border: 2px solid {theme.FOCUS_HEX}; }}
 QToolButton:disabled {{ color: {theme.rgba('muted', 90)}; }}""")
         self.setMinimumWidth(460)
-        lay = self.chrome("Agent 会话", spacing=10)
+        lay = self.chrome(tr("canvas.agent_session"), spacing=10)
 
         # ---- 方式：新建 / 接入
         row = QHBoxLayout()
-        self.b_new = self._big("sdd-session-mode-new", "terminal", "新建会话", "在新的 tmux/psmux 会话里启动",
+        self.b_new = self._big("sdd-session-mode-new", "terminal", tr("session_dialog.new_session"), tr("session_dialog.start_new_tmux_psmux_session"),
                                "mode")
-        self.b_attach = self._big("sdd-session-mode-attach", "sync", "接入已有", "接入已经在跑 Agent 的会话",
+        self.b_attach = self._big("sdd-session-mode-attach", "sync", tr("session_dialog.attach_existing"), tr("session_dialog.attach_session_already_running_agent"),
                                   "mode")
         g = QButtonGroup(self)
         g.setExclusive(True)
@@ -112,8 +113,8 @@ QToolButton:disabled {{ color: {theme.rgba('muted', 90)}; }}""")
         f = QFormLayout(self.page_new)
         f.setContentsMargins(0, 0, 0, 0)
         agents = QHBoxLayout()
-        self.b_claude = self._big("sdd-session-claude", "spark", "Claude", "交互式 Claude Code", "agent")
-        self.b_codex = self._big("sdd-session-codex", "spark", "Codex", "交互式 Codex CLI", "agent")
+        self.b_claude = self._big("sdd-session-claude", "spark", "Claude", tr("session_dialog.interactive_claude_code"), "agent")
+        self.b_codex = self._big("sdd-session-codex", "spark", "Codex", tr("session_dialog.interactive_codex_cli"), "agent")
         ga = QButtonGroup(self)
         ga.setExclusive(True)
         for b in (self.b_claude, self.b_codex):
@@ -123,18 +124,18 @@ QToolButton:disabled {{ color: {theme.rgba('muted', 90)}; }}""")
         wd = QHBoxLayout()
         self.workdir = QLineEdit(getattr(settings, "agent_workdir", "") or os.path.expanduser("~"))
         self.workdir.setObjectName("sdd-session-workdir")
-        self.workdir.setAccessibleName("工作目录")
-        b_pick = QPushButton("选择…")
+        self.workdir.setAccessibleName(tr("session_dialog.working_folder"))
+        b_pick = QPushButton(tr("session_dialog.choose"))
         b_pick.setObjectName("sdd-session-pickdir")
-        b_pick.setAccessibleName("选择工作目录")
+        b_pick.setAccessibleName(tr("session_dialog.choose_working_folder"))
         b_pick.clicked.connect(self._pick_dir)
         wd.addWidget(self.workdir, 1)
         wd.addWidget(b_pick)
-        f.addRow("工作目录", wd)
+        f.addRow(tr("session_dialog.working_folder"), wd)
         self.name = QLineEdit()
         self.name.setObjectName("sdd-session-name")
-        self.name.setPlaceholderText("自动")
-        f.addRow("会话名", self.name)
+        self.name.setPlaceholderText(tr("session_dialog.auto"))
+        f.addRow(tr("session_dialog.session_name"), self.name)
         lay.addWidget(self.page_new)
 
         # ---- 接入
@@ -144,21 +145,21 @@ QToolButton:disabled {{ color: {theme.rgba('muted', 90)}; }}""")
         self.session = QComboBox()
         self.session.setObjectName("sdd-session-target")
         self.session.setEditable(True)
-        self.session.setAccessibleName("tmux / psmux 会话名")
-        self.session.lineEdit().setPlaceholderText("会话名，例如 work")
+        self.session.setAccessibleName(tr("session_dialog.tmux_psmux_session_name"))
+        self.session.lineEdit().setPlaceholderText(tr("session_dialog.session_name_e_g_work"))
         self.session.setEditText(preset_session)
-        f.addRow("会话", self.session)
+        f.addRow(tr("session_dialog.session"), self.session)
         self.pane = QComboBox()
         self.pane.setObjectName("sdd-session-pane")
-        self.pane_label = QLabel("窗格")
+        self.pane_label = QLabel(tr("session_dialog.pane_2"))
         f.addRow(self.pane_label, self.pane)
         self.history_picker = HistoryStartPicker()
         self.start = self.history_picker.combo
         self._history_preview = None
         self.start.setObjectName("sdd-session-start")
-        self.start.setAccessibleName("从哪一轮开始导入")
-        self.start.setToolTip("从哪一轮开始放到画布上")
-        self.start_label = QLabel("导入历史")
+        self.start.setAccessibleName(tr("session_dialog.start_importing_from_which_turn"))
+        self.start.setToolTip(tr("session_dialog.start_which_turn_canvas"))
+        self.start_label = QLabel(tr("session_dialog.import_history"))
         f.addRow(self.start_label, self.history_picker)
         self._show_start(False)
         self.pane.currentIndexChanged.connect(lambda _i: self._load_history())
@@ -172,9 +173,9 @@ QToolButton:disabled {{ color: {theme.rgba('muted', 90)}; }}""")
         lay.addWidget(self.status)
         btns = QHBoxLayout()
         btns.addStretch(1)
-        self.b_cancel = QPushButton("取消")
+        self.b_cancel = QPushButton(tr("canvas.cancel"))
         self.b_cancel.clicked.connect(self.reject)
-        self.b_ok = QPushButton(icon("terminal", theme.ON_ACCENT), "放到画布")
+        self.b_ok = QPushButton(icon("terminal", theme.ON_ACCENT), tr("session_dialog.put_on_canvas"))
         self.b_ok.setObjectName("primary")
         self.b_ok.setDefault(True)
         self.b_ok.clicked.connect(self.go)
@@ -222,8 +223,8 @@ QToolButton:disabled {{ color: {theme.rgba('muted', 90)}; }}""")
                 path = next((c for c in candidate_paths(kind) if os.path.isfile(c)), "")
             ok[kind] = bool(path)
             b.setEnabled(bool(path))
-            label = info.label() if info is not None else ("已找到" if path else "本机没有找到")
-            b.setToolTip(f"{b.toolTip()}\n{label}" if path else "本机没有找到这个命令")
+            label = info.label() if info is not None else (tr("session_dialog.found") if path else tr("session_dialog.not_found_on_this_machine"))
+            b.setToolTip(f"{b.toolTip()}\n{label}" if path else tr("session_dialog.command_was_found_machine"))
         for kind, b in (("claude", self.b_claude), ("codex", self.b_codex)):
             if ok[kind]:
                 b.setChecked(True)
@@ -233,7 +234,7 @@ QToolButton:disabled {{ color: {theme.rgba('muted', 90)}; }}""")
         new = self.b_new.isChecked()
         self.page_new.setVisible(new)
         self.page_attach.setVisible(not new)
-        self.b_ok.setText("启动" if new else "接入")
+        self.b_ok.setText(tr("session_dialog.start") if new else tr("session_dialog.attach"))
         self._update_ok()
         self.adjustSize()
 
@@ -247,7 +248,7 @@ QToolButton:disabled {{ color: {theme.rgba('muted', 90)}; }}""")
             self.b_ok.setEnabled(bool(self.session.currentText().strip()))
 
     def _pick_dir(self):
-        d = QFileDialog.getExistingDirectory(self, "选择工作目录", self.workdir.text())
+        d = QFileDialog.getExistingDirectory(self, tr("session_dialog.choose_working_folder"), self.workdir.text())
         if d:
             self.workdir.setText(d)
 
@@ -270,7 +271,7 @@ QToolButton:disabled {{ color: {theme.rgba('muted', 90)}; }}""")
             self.session.setEditText(cur or (next((n for n, k in rows if k), "") if not self.b_new.isChecked() else ""))
             self.session.blockSignals(False)
             if not rows:
-                self.say("没有正在运行的 tmux/psmux 会话")
+                self.say(tr("session_dialog.no_running_tmux_psmux_sessions"))
             self._probe()
 
         def fail(msg):
@@ -307,17 +308,17 @@ QToolButton:disabled {{ color: {theme.rgba('muted', 90)}; }}""")
             self._history_preview = res
             rows = res["rows"]
             if res.get("existing"):
-                self.start_label.setText("补入更早的历史")
+                self.start_label.setText(tr("session_dialog.backfill_earlier_history"))
             else:
-                self.start_label.setText("导入历史")
+                self.start_label.setText(tr("session_dialog.import_history"))
             if not rows:
                 if res.get("existing"):
-                    self.say("已在画布上，历史都在链上")
+                    self.say(tr("session_dialog.already_canvas_all_history_chain"))
                 return
             self.history_picker.load(res)
             self._show_start(True)
-            src = "Agent 保存的会话记录" if res["source"] == "transcript" else "终端回滚"
-            self.say(("已在画布上 · " if res.get("existing") else "") + f"{len(rows)} 轮（{src}）"
+            src = tr("session_dialog.agent_saved_transcript") if res["source"] == "transcript" else tr("canvas.terminal_scrollback")
+            self.say((tr("session_dialog.already_on_the_canvas") if res.get("existing") else "") + tr("session_dialog.turns").format(n=len(rows), src=src)
                      + (f" · {res['note']}" if res.get("note") else ""))
             self.adjustSize()
 
@@ -349,13 +350,13 @@ QToolButton:disabled {{ color: {theme.rgba('muted', 90)}; }}""")
             self.pane.setVisible(many)
             self.pane_label.setVisible(many)
             if not agents:
-                self.say(f"会话「{name}」里没有找到正在运行的 Claude / Codex"
+                self.say(tr("session_dialog.running_claude_codex_found_session").format(name=name)
                          + (f"：{found[0][2]}" if len(found) == 1 else ""), error=True)
             elif len(agents) > 1:
-                self.say(f"{len(agents)} 个窗格在跑 Agent")
+                self.say(tr("session_dialog.panes_are_running_an_agent").format(n=len(agents)))
             else:
                 p, k, why = agents[0]
-                self.say(f"{k} · 窗格 {p.window}.{p.pane}")
+                self.say(tr("session_dialog.pane").format(agent=k, window=p.window, pane=p.pane))
             self.adjustSize()
 
         def fail(msg):
@@ -373,12 +374,12 @@ QToolButton:disabled {{ color: {theme.rgba('muted', 90)}; }}""")
             kind = "claude" if self.b_claude.isChecked() else "codex"
             wd = os.path.expanduser(self.workdir.text().strip() or "~")
             name = self.name.text().strip()
-            self.say(f"正在启动 {kind.capitalize()}…（目录信任等提示请在终端里确认）")
+            self.say(tr("session_dialog.starting_confirm_folder_trust_prompts").format(agent=kind.capitalize()))
             prepare = (lambda: self.m.prepare_create(kind, wd, name))
         else:
             name = self._session_name()
             pane = self.pane.currentData() if self.pane.isVisible() else ""
-            self.say(f"正在核对「{name}」…")
+            self.say(tr("session_dialog.checking").format(name=name))
             prepare = (lambda: self.m.prepare_attach(name, pane or ""))
         start = self.start.currentData() if not self.b_new.isChecked() and self.start.count() else -1
         preview = self._history_preview

@@ -15,6 +15,8 @@ from PySide6.QtCore import QRect, Qt, QTimer
 from PySide6.QtGui import QColor, QFont, QGuiApplication, QImage, QPainter
 from PySide6.QtWidgets import QApplication, QWidget
 
+from .i18n import tr
+
 
 def _pump(seconds):
     end = time.time() + seconds
@@ -134,8 +136,8 @@ def run(out_path: str = "") -> int:
         res = ocr.recognize(image_png(img), "")
         words = [w["text"] for ln in (res or []) for w in ln]
         log("  ocr words:", words)
-        check("OCR 识别合成英文", ocr.backend() == "none" or "idempotent" in words,
-              "无 OCR 引擎，将退化为模型给框" if ocr.backend() == "none" else "")
+        check(tr("selfcheck.ocr_recognizes_synthetic_english"), ocr.backend() == "none" or "idempotent" in words,
+              tr("selfcheck.ocr_engine_falls_back_model") if ocr.backend() == "none" else "")
     except Exception:
         check("OCR", False, traceback.format_exc(limit=2))
 
@@ -145,22 +147,22 @@ def run(out_path: str = "") -> int:
             got = []
             h = HookThread({"probe": "Ctrl+Shift+Alt+F24"}, got.append, lambda *a: None, middle_drag=False)
             h.start()
-            check("注册测试快捷键", not h.failed, "; ".join(h.failed))
-            check("中键模式关闭时不安装鼠标钩子", h.hook_installed is False)
+            check(tr("selfcheck.register_test_hotkey"), not h.failed, "; ".join(h.failed))
+            check(tr("selfcheck.mouse_hook_installed_middle_button"), h.hook_installed is False)
             from .winhooks import win32_libs
             u, _k = win32_libs()
             u.PostThreadMessageW(h._tid, 0x0312, 1, 0)  # 模拟 WM_HOTKEY
             t0 = time.time()
             while not got and time.time() - t0 < 2:
                 time.sleep(0.02)
-            check("WM_HOTKEY 回调", got == ["probe"])
+            check(tr("selfcheck.wm_hotkey_callback"), got == ["probe"])
             h.stop()
             h2 = HookThread({}, lambda n: None, lambda *a: None, middle_drag=True)
             h2.start()
-            check("安装中键低级鼠标钩子 (x64 句柄)", h2.hook_installed, "; ".join(h2.failed))
+            check(tr("selfcheck.install_middle_button_low_level"), h2.hook_installed, "; ".join(h2.failed))
             h2.stop()
         except Exception:
-            check("快捷键/钩子", False, traceback.format_exc(limit=3))
+            check(tr("selfcheck.hotkey_hooks"), False, traceback.format_exc(limit=3))
 
     # 3) 截图排除 + 真实录屏
     anim = _Animated()
@@ -175,10 +177,11 @@ def run(out_path: str = "") -> int:
         w.show()
         _pump(0.1)
         ex = exclude_from_capture(w.winId())
-        check("SetWindowDisplayAffinity(排除截图)", ex or not IS_WIN, "" if IS_WIN else "非 Windows 跳过")
+        check(tr("selfcheck.setwindowdisplayaffinity_exclude_from_capture"), ex or not IS_WIN,
+              "" if IS_WIN else tr("selfcheck.skipped_off_windows"))
         w.close()
     except Exception:
-        check("排除截图", False, traceback.format_exc(limit=2))
+        check(tr("selfcheck.exclude_from_capture"), False, traceback.format_exc(limit=2))
 
     try:
         from .recorder import Recorder
@@ -193,22 +196,24 @@ def run(out_path: str = "") -> int:
         rec.start()
         _pump(2.0)
         rec.stop()
-        check("录屏完成", bool(done), rec.error or rec.state)
+        check(tr("selfcheck.recording_finished"), bool(done), rec.error or rec.state)
         if done:
             cap = st.captures[done[0]]
             rd = AviReader(st.video_path(cap.id))
             log(f"  avi: {st.video_path(cap.id)}  frames={len(rd)}  fps={rd.fps:.2f}  "
                 f"size={rd.w}x{rd.h}  dur={cap.duration:.2f}s  bytes={os.path.getsize(st.video_path(cap.id))}")
-            check("录到多帧", len(rd) >= 8, f"{len(rd)} 帧")
+            check(tr("selfcheck.multiple_frames_recorded"), len(rd) >= 8, tr("selfcheck.frames").format(n=len(rd)))
             moving = sum(1 for d in cap.frame_diff[1:] if d > 0.5)
-            check("画面变化被录下", moving >= len(rd) // 3, f"{moving}/{len(rd) - 1} 帧有变化")
+            check(tr("selfcheck.visual_changes_recorded"), moving >= len(rd) // 3,
+                  tr("selfcheck.frames_changed").format(moving=moving, total=len(rd) - 1))
             first = QImage.fromData(rd.frame(0), "JPG")
             edge_red = sum(1 for x in range(0, first.width(), 4)
                            if (lambda c: c.red() > 220 and c.green() < 80 and c.blue() < 80)(first.pixelColor(x, 0)))
-            check("红框/控制条没有被录进去", edge_red < first.width() // 16, f"顶边红像素 {edge_red}")
-            log("  请用 系统媒体播放器 打开上面的 .avi 确认可以播放")
+            check(tr("selfcheck.red_border_control_bar_recorded"), edge_red < first.width() // 16,
+                  tr("selfcheck.red_pixels_top_edge").format(n=edge_red))
+            log(tr("selfcheck.open_avi_above_system_media"))
     except Exception:
-        check("录屏", False, traceback.format_exc(limit=3))
+        check(tr("app.record_screen"), False, traceback.format_exc(limit=3))
     anim.close()
 
     log("RESULT:", "ALL OK" if not fails else "FAILED: " + ", ".join(fails))
