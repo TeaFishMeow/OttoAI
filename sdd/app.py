@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import os
 import sys
+import tempfile
+from contextlib import contextmanager
 
 from PySide6.QtCore import QObject, QPoint, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QCursor
@@ -35,13 +37,13 @@ class Bridge(QObject):
 
 
 class App(QObject):
-    def __init__(self, qapp):
+    def __init__(self, qapp, *, diagnostic=False):
         super().__init__()
         self.qapp = qapp
         self.settings = load_settings()
         self.settings.theme = theme.apply(getattr(self.settings, "theme", theme.DEFAULT), qapp)
         self.store = Store(data_dir())
-        self.canvas = CanvasOverlay(self.store, self.settings, self.client)
+        self.canvas = CanvasOverlay(self.store, self.settings, self.client, autosave=not diagnostic)
         self.canvas.request_gloss_view.connect(self.open_gloss_view)
         self.canvas.request_settings.connect(self.open_settings)
         self.canvas.request_capture.connect(self.start_from_canvas)
@@ -66,6 +68,11 @@ class App(QObject):
         self.bridge.mid.connect(self.on_mid, Qt.QueuedConnection)
         self.bridge.agents.connect(self._on_agents, Qt.QueuedConnection)
         self.hooks = None
+        if diagnostic:
+            # 临时自检与常驻实例可以并行，避免抢占全局热键、显示第二个托盘或启动更新检查。
+            self.tray = QSystemTrayIcon(self)
+            self.detect_agents()
+            return
         self.start_hooks()
         from .update_tray import UpdateController
         self.updates = UpdateController(self)
@@ -408,6 +415,40 @@ class App(QObject):
         agents.kill_all()  # 不留下任何 CLI 子进程
         self.tray.hide()
         self.qapp.quit()
+
+
+@contextmanager
+def diagnostic_app(prefix):
+    """把一次 CLI 自检用到的画布、会话和磁盘文件限制在同一次调用里。"""
+    with tempfile.TemporaryDirectory(prefix=prefix, ignore_cleanup_errors=True) as home:
+        previous = os.environ.get("SDD_HOME")
+        os.environ["SDD_HOME"] = home
+        try:
+            app = App(QApplication.instance(), diagnostic=True)
+            try:
+                yield app
+            finally:
+                c = app.canvas
+                c.hide()
+                if app.gloss_overlay is not None:
+                    app.gloss_overlay.close()
+                app.explanations.cancel()
+                app.sessions.shutdown()
+                for task in c._tasks.values():
+                    task.cancel()
+                agents.kill_all()
+                theme.unsubscribe(c._on_theme)
+                for timer in (c._session_sync, c._flush, c._anim):
+                    timer.stop()
+                c.shutdown_typesetting()
+                app.store._listeners.clear()
+                c.deleteLater()
+                app.deleteLater()
+        finally:
+            if previous is None:
+                os.environ.pop("SDD_HOME", None)
+            else:
+                os.environ["SDD_HOME"] = previous
 
 
 # ---------------------------------------------------------------- 系统集成
