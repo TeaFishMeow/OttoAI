@@ -22,35 +22,79 @@ import re
 from functools import lru_cache
 
 from PySide6.QtCore import QPointF, QRectF, Qt, QUrl
-from PySide6.QtGui import (QColor, QFont, QFontDatabase, QFontMetricsF, QImage, QPainter, QPainterPath, QPen,
-                           QTextCharFormat, QTextCursor, QTextDocument, QTextImageFormat)
+from PySide6.QtGui import (QBrush, QColor, QFont, QFontDatabase, QFontMetricsF, QImage, QPainter, QPainterPath, QPen,
+                           QTextCharFormat, QTextCursor, QTextDocument, QTextFrameFormat, QTextImageFormat,
+                           QTextLength, QTextTable)
 
 # ===================================================================================== 定界
-_FENCE = re.compile(r"^( {0,3})(`{3,}|~{3,})[^\n]*\n.*?^\1?\2[`~]*[ \t]*$", re.M | re.S)
-_CODE = re.compile(r"(`+)(?!`).+?(?<!`)\1(?!`)", re.S)
+_CODE = re.compile(
+    # 流式代码块在闭合前一直延伸到当前回答的结尾。
+    r"^ {0,3}(?P<fence>`{3,}|~{3,})[^\n]*\n.*?(?:^ {0,3}(?P=fence)[`~]*[ \t]*\r?$|\Z)"
+    r"|(?<!`)(?P<ticks>`+)(?!`).+?(?<!`)(?P=ticks)(?!`)", re.M | re.S)
 _MATH = re.compile(
-    r"\\\[(?P<d1>.+?)\\\]"                                     # \[ … \]
-    r"|\$\$(?P<d2>.+?)\$\$"                                    # $$ … $$
-    r"|\\\((?P<i1>.+?)\\\)"                                    # \( … \)
-    r"|(?<![\\$\w])\$(?P<i2>[^\s$](?:[^$\n]*?[^\s$\\])?)\$(?!\d)",   # $ … $
+    r"(?<!\\)\\\[(?P<d1>.+?)\\\]"                              # \[ … \]
+    r"|(?<!\\)\$\$(?P<d2>.+?)\$\$"                             # $$ … $$
+    r"|(?P<d3>(?<!\\)\\begin\{(?P<env>equation\*?|align\*?|aligned|gather\*?|gathered|[pbBvV]?matrix|cases)\}"
+    r".*?\\end\{(?P=env)\})"
+    r"|(?<!\\)\\\((?P<i1>.+?)\\\)"                             # \( … \)
+    r"|(?<![\\$a-zA-Z0-9_])\$(?P<i2>[^\s$](?:[^$\n]*?[^\s$\\])?)\$(?![a-zA-Z0-9_])",  # 中文可紧挨 $ … $
     re.S)
 
 
 def extract(md: str):
     """[(start, end, tex, display)]：md 里的公式片段（代码块 / 行内代码里的不算）。"""
-    if not md or ("\\" not in md and "$" not in md):
+    if not md or not any(token in md for token in ('\\', '$', '```', '~~~')):
         return []
-    blocked = [m.span() for m in _FENCE.finditer(md)]
-    blocked += [m.span() for m in _CODE.finditer(md) if not any(a <= m.start() < b for a, b in blocked)]
-    out = []
-    for m in _MATH.finditer(md):
-        if any(a < m.end() and m.start() < b for a, b in blocked):      # 和代码有重叠就不算
-            continue
-        tex = m.group("d1") or m.group("d2") or m.group("i1") or m.group("i2") or ""
-        if not tex.strip():
-            continue
-        out.append((m.start(), m.end(), tex.strip(), bool(m.group("d1") or m.group("d2"))))
-    return out
+    # 每段正文单独匹配，代码里的定界符不会吞掉后面真正的公式。
+    start = 0
+    spans, out = [], []
+    for code in _CODE.finditer(md):
+        spans.append((start, code.start()))
+        start = code.end()
+        # GitHub Markdown 的 math 围栏明确要求排版。普通代码块、latex
+        # 示例和流式输出中尚未闭合的围栏仍按代码显示。
+        fence = code.group('fence')
+        if fence:
+            lines = code.group().splitlines()
+            if (len(lines) >= 3 and lines[0].lstrip()[len(fence):].strip() == 'math'
+                    and lines[-1].strip().startswith(fence) and not lines[-1].strip().strip(fence[0])):
+                tex = '\n'.join(lines[1:-1]).strip()
+                if tex:
+                    out.append((code.start(), code.end(), tex, True))
+    spans.append((start, len(md)))
+    for a, b in spans:
+        for m in _MATH.finditer(md, a, b):
+            display = m.group("d1") or m.group("d2") or m.group("d3")
+            tex = (display or m.group("i1") or m.group("i2")).strip()
+            if m.group("env") in ("equation", "equation*"):
+                tex = tex[tex.index("}") + 1:tex.rindex("\\end")].strip()
+            if tex:
+                out.append((m.start(), m.end(), tex, bool(display)))
+    return sorted(out)
+
+
+_OPEN_FORMULA = re.compile(
+    r"(?<!\\)(?:\\\[|\\\(|\$\$|\\begin\{(?:equation\*?|align\*?|aligned|gather\*?|gathered|[pbBvV]?matrix|cases)\})"
+    r"|(?<![\\$a-zA-Z0-9_])\$(?=[^\s$])(?=[^$\n]*[\\^_])")
+
+
+def streaming_text(md: str, spans: list) -> str:
+    """只暂缓最后一段尚未闭合的公式。存档、已完成的回答和代码里的例子保留原文。"""
+    last = spans[-1][1] if spans else 0
+    paragraph = md.rfind("\n\n", last)
+    if paragraph >= 0:
+        last = paragraph + 2
+    match = _OPEN_FORMULA.search(md, last)
+    if match is None:
+        return md
+    for code in _CODE.finditer(md):
+        if code.start() > match.start():
+            break
+        if code.end() > match.start():
+            match = _OPEN_FORMULA.search(md, code.end())
+            if match is None:
+                return md
+    return md[:match.start()] + "…"
 
 
 # ===================================================================================== 字体
@@ -927,7 +971,7 @@ class _L:
 @lru_cache(maxsize=512)
 def _render(tex: str, px: float, rgba: int, display: bool, dpr: float):
     color = QColor.fromRgba(rgba)
-    from .mathlayout import typeset
+    from .mathlayout import raster, typeset
     try:
         result = typeset(tex, px, color, display, dpr)
         if result is not None:
@@ -943,35 +987,52 @@ def _render(tex: str, px: float, rgba: int, display: bool, dpr: float):
     pad = max(1.0, px * 0.08)
     w = box.w + 2 * pad
     h = box.a + box.d + 2 * pad
-    img = QImage(max(1, int(round(w * dpr))), max(1, int(round(h * dpr))), QImage.Format_ARGB32_Premultiplied)
-    img.fill(Qt.transparent)
-    p = QPainter(img)
-    p.setRenderHint(QPainter.Antialiasing)
-    p.setRenderHint(QPainter.TextAntialiasing)
-    p.scale(dpr, dpr)
-    box.draw(p, pad, pad + box.a)
-    p.end()
-    img.setDevicePixelRatio(dpr)
+    img = raster(w, h, dpr)
+    with QPainter(img) as painter:
+        painter.setRenderHints(QPainter.Antialiasing | QPainter.TextAntialiasing)
+        box.draw(painter, pad, pad + box.a)
     return img, pad + box.a, w, h
 
 
 def render(tex: str, px: float, color, display: bool = False, dpr: float = 1.0):
     """(QImage, 基线到图片顶部的距离, 逻辑宽, 逻辑高)。图片的 devicePixelRatio = dpr。"""
     c = QColor(color)
+    # STIX Two has a smaller x-height than the UI sans-serif fonts. Like KaTeX (1.21em), set inline math a
+    # little larger than the running text so letters, scripts and inline fractions read at the same weight.
+    if not display:
+        px *= INLINE_SCALE
     return _render(tex, float(px), c.rgba(), bool(display), float(dpr))
 
 
+INLINE_SCALE = 1.15
+DISPLAY_SCALE = 1.22
+
+
+def _render_display(tex, size, color, dpr, max_w):
+    """行间公式比可用宽度宽时，先像排版软件那样在顶层关系符处换行（一行一个 =），仍放不下才整体缩小。"""
+    result = render(tex, size, color, True, dpr)
+    if max_w and result[2] > max_w:
+        from .mathlayout import break_lines, normalize
+        body, tag = normalize(tex)
+        broken = break_lines(body) if tag is None else None
+        if broken:
+            alt = render(broken, size, color, True, dpr)
+            if alt[2] < result[2]:
+                return alt
+    return result
+
+
 # ===================================================================================== 嵌进 markdown
-def _pad(img: QImage, dpr: float, bottom: float) -> QImage:
-    """在图片下面补 bottom 逻辑像素的透明边。"""
-    extra = int(round(bottom * dpr))
-    if extra <= 0:
+def _pad(img: QImage, dpr: float, bottom: float, top: float = 0.0) -> QImage:
+    """在图片下面补 bottom、上面补 top 逻辑像素的透明边。"""
+    extra, lift = max(0, int(round(bottom * dpr))), max(0, int(round(top * dpr)))
+    if extra + lift <= 0 or img.width() * (img.height() + extra + lift) > 4_000_000:
         return img
-    out = QImage(img.width(), img.height() + extra, QImage.Format_ARGB32_Premultiplied)
+    out = QImage(img.width(), img.height() + extra + lift, QImage.Format_ARGB32_Premultiplied)
     out.fill(Qt.transparent)
     out.setDevicePixelRatio(dpr)            # 先设缩放比再画：否则高分屏图会被缩成一半
     p = QPainter(out)
-    p.drawImage(0, 0, img)
+    p.drawImage(QPointF(0, lift / dpr), img)
     p.end()
     return out
 
@@ -992,45 +1053,191 @@ def _inline_fit(base: float, h: float, font: QFont):
     return (px if px > px0 else 0), max(0.0, desc - depth)
 
 
-def apply_markdown(doc: QTextDocument, md: str, px: float, color, dpr: float = 1.0, max_w: float = 0):
+def _style_tables(doc, px, color):
+    """表格保留 Qt 的单元格、对齐和选择行为。细分隔线与表头底色取自当前文字色。"""
+    border = QColor(color)
+    border.setAlpha(54)
+    header = QColor(color)
+    header.setAlpha(16)
+    for table in doc.rootFrame().childFrames():
+        if not isinstance(table, QTextTable):
+            continue
+        fmt = table.format()
+        fmt.setWidth(QTextLength(QTextLength.PercentageLength, 100))
+        fmt.setCellPadding(max(4, round(px * 0.4)))
+        fmt.setCellSpacing(0)
+        fmt.setBorderCollapse(True)
+        fmt.setBorder(1)
+        fmt.setBorderBrush(QBrush(border))
+        fmt.setBorderStyle(QTextFrameFormat.BorderStyle_Solid)
+        fmt.setTopMargin(px * 0.55)
+        fmt.setBottomMargin(px * 0.55)
+        table.setFormat(fmt)
+        for column in range(table.columns()):
+            cell = table.cellAt(0, column)
+            cell_format = cell.format()
+            cell_format.setBackground(QBrush(header))
+            cell.setFormat(cell_format)
+
+
+@lru_cache(maxsize=512)
+def _preview_formula(tex, px, rgba, width, dpr):
+    """长回答首次打开时给公式留一个可读的位置。和精排共用图片编号和原文，选区不会漂移。"""
+    font = QFont()
+    font.setPixelSize(round(px))
+    fm = QFontMetricsF(font)
+    from .mathlayout import raster
+    text = fm.elidedText(tex_to_plain(tex).replace("\n", " "), Qt.ElideRight, max(1, width - 2))
+    image = raster(min(width, fm.horizontalAdvance(text) + 2), fm.height(), dpr)
+    with QPainter(image) as painter:
+        painter.setPen(QColor.fromRgba(rgba))
+        painter.setFont(font)
+        painter.drawText(QPointF(1, fm.ascent()), text)
+    return image
+
+
+def apply_markdown(doc: QTextDocument, md: str, px: float, color, dpr: float = 1.0, max_w: float = 0,
+                   *, spans=None, preview=False, cancel=None, previous_images=None):
     """代替 doc.setMarkdown(md)：公式换成图片资源，行内的和文字基线对齐，行间的单独一段居中。
     调用前先 setDefaultFont（对齐按默认字体算）。max_w>0 时，比它宽的公式按比例缩小到这个宽度。返回公式个数。"""
-    spans = extract(md or "")
+    if spans is None:
+        spans = extract(md or "")
     doc._sdd_formula_sources = {}
+    doc._sdd_formula_width = 0.0
+    doc._sdd_wide_formulas = {}
+    doc._sdd_formula_images = {}
+    doc._sdd_pending_math = False
     if not spans:
         doc.setMarkdown(md or "")
+        if md and "|" in md:
+            _style_tables(doc, px, color)
         return 0
     font = doc.defaultFont()
-    parts, last, metas = [], 0, {}
+    parts, last, metas, images = [], 0, {}, {}
     for i, (a, b, tex, disp) in enumerate(spans):
+        if cancel and cancel():
+            return 0
         parts.append(md[last:a])
         url = f"sddmath:{i}"
-        doc._sdd_formula_sources[url] = (r'\[' + tex + r'\]') if disp else (r'\(' + tex + r'\)')
-        img, base, w, h = render(tex, px * (1.08 if disp else 1.0), color, disp, dpr)
-        fpx = 0
+        doc._sdd_formula_sources[url] = md[a:b]
+        if disp and "|" in md[md.rfind("\n", 0, a) + 1:a]:
+            eol = md.find("\n", b)
+            if md.find("|", b, eol if eol >= 0 else len(md)) >= 0:
+                disp = False   # 表格里的行间标记不能截断 Markdown 的整行
+        # Qt 的 markdown 只保留 alt 非空的图片；行间公式前后留空行，自成一段
+        parts.append(f"\n\n![m]({url})\n\n" if disp else f"![m]({url})")
+        last = b
+        # 同一回答继续流式输出时，已经精排的公式保留尺寸、基线和原图。
+        # URL 和文档位置仍按这次的 Markdown 生成，避免闭合代码块或表格后选错公式。
+        key = (tex, disp)
+        cached = doc._sdd_formula_images.get(key)
+        if cached is None and previous_images:
+            cached = previous_images.get(key)
+        if cached is not None:
+            images[url], metas[url], natural_width = cached
+            doc._sdd_formula_images[key] = cached
+            doc._sdd_formula_width = max(doc._sdd_formula_width, natural_width)
+            continue
+        size = px * DISPLAY_SCALE if disp else px
+        if preview:
+            doc._sdd_pending_math = True
+            img = _preview_formula(tex, size, color.rgba(), max_w or 800, dpr)
+            images[url] = img
+            logical = img.deviceIndependentSize()
+            metas[url] = (logical.width(), logical.height(), disp, 0, None)
+            doc._sdd_formula_width = float("inf")
+            continue
+        img, base, w, h = (_render_display(tex, size, color, dpr, max_w) if disp
+                           else render(tex, size, color, disp, dpr))
+        natural_width = w
+        doc._sdd_formula_width = max(doc._sdd_formula_width, w)
+        original = (img, w, h) if max_w and w > max_w * 1.1 else None
+        fpx, k = 0, 1.0
         if max_w and w > max_w:                  # 窄节点里放不下：整张按比例缩小（基线跟着缩）
             k = max_w / w
             w, h, base = w * k, h * k, base * k
         if not disp:
             fpx, pad = _inline_fit(base, h, font)
-            if pad > 0:
-                img = _pad(img, dpr, pad)
-                h += round(pad * dpr) / dpr
-        metas[url] = (w, h, disp, fpx, img)
-        # Qt 的 markdown 只保留 alt 非空的图片；行间公式前后留空行，自成一段
-        parts.append(f"\n\n![m]({url})\n\n" if disp else f"![m]({url})")
-        last = b
+            # 矮的公式（μ、x）上面补到正文字体的 ascent：只有公式的表格格子、列表项与旁边的文字同一条基线，
+            # 不会因为行高比文字矮而整体上移。
+            f = QFont(font)
+            if fpx:
+                f.setPixelSize(fpx)
+            lift = max(0.0, QFontMetricsF(font).ascent() - (h + pad - QFontMetricsF(f).descent()))
+            if pad > 0 or lift > 0:
+                # 先按实际显示尺寸缩图，避免透明边随宽公式一同缩小、导致基线偏移。
+                if k < 1:
+                    img = img.scaled(max(1, round(w * dpr)), max(1, round(h * dpr)),
+                                     Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+                    img.setDevicePixelRatio(dpr)
+                r = img.devicePixelRatio()
+                img = _pad(img, r, pad, lift)
+                h += (round(pad * r) + round(lift * r)) / r
+        images[url] = img
+        metas[url] = (w, h, disp, fpx, original)
+        doc._sdd_formula_images[key] = (img, metas[url], natural_width)
     parts.append(md[last:])
     doc.setMarkdown("".join(parts))           # setMarkdown 会清掉资源：图片在它之后再登记
-    for url, m in metas.items():
-        doc.addResource(QTextDocument.ImageResource, QUrl(url), m[4])
-    _fix_images(doc, metas, font)
+    for url, img in images.items():
+        doc.addResource(QTextDocument.ImageResource, QUrl(url), img)
+    if metas:
+        _fix_images(doc, metas, font)
+    if "|" in md:
+        _style_tables(doc, px, color)
     return len(spans)
 
 
 def formula_sources(doc: QTextDocument) -> dict:
     """Original TeX for embedded formulas, used when copying selected text."""
     return getattr(doc, '_sdd_formula_sources', {})
+
+
+def find_formula(doc: QTextDocument, text: str) -> QTextCursor:
+    """原始 TeX 命中时选中渲染后的整条公式。"""
+    term = text.casefold()
+    matches = {url for url, source in formula_sources(doc).items() if term in source.casefold()}
+    if matches:
+        block = doc.begin()
+        while block.isValid():
+            it = block.begin()
+            while not it.atEnd():
+                frag = it.fragment()
+                fmt = frag.charFormat()
+                if fmt.isImageFormat() and fmt.toImageFormat().name() in matches:
+                    cursor = QTextCursor(doc)
+                    cursor.setPosition(frag.position())
+                    cursor.movePosition(QTextCursor.NextCharacter, QTextCursor.KeepAnchor)
+                    return cursor
+                it += 1
+            block = block.next()
+    return QTextCursor()
+
+
+def selection_text(cursor: QTextCursor) -> str:
+    """选中的富文本转为可粘贴的纯文本。保留公式原文，表格用换行和制表符分隔。"""
+    text = cursor.selectedText()
+    if not cursor.hasComplexSelection() and not any(ch in text for ch in "\ufffc\ufdd0\ufdd1"):
+        return text.replace("\u2029", "\n").replace("\u2028", "\n")
+    sources = formula_sources(cursor.document())
+    doc = QTextDocument()
+    QTextCursor(doc).insertFragment(cursor.selection())
+    parts = []
+    previous_row = None
+    block = doc.begin()
+    while block.isValid():
+        table = QTextCursor(block).currentTable()
+        row = (table, table.cellAt(block.position()).row()) if table is not None else None
+        if parts:
+            parts.append("\t" if row is not None and row == previous_row else "\n")
+        previous_row = row
+        it = block.begin()
+        while not it.atEnd():
+            frag = it.fragment()
+            fmt = frag.charFormat()
+            parts.append(sources.get(fmt.toImageFormat().name(), "") if fmt.isImageFormat() else frag.text())
+            it += 1
+        block = block.next()
+    return "".join(parts).replace("\u2028", "\n")
 
 
 def _fix_images(doc, metas, font):
@@ -1045,7 +1252,7 @@ def _fix_images(doc, metas, font):
             fmt = frag.charFormat()
             meta = metas.get(fmt.toImageFormat().name()) if fmt.isImageFormat() else None
             if meta is not None:
-                found = True
+                found = found or meta[2]  # 仅显式行间公式居中，保留表格单元格和行内公式的对齐方式
                 edits.append((frag.position(), frag.length(), fmt.toImageFormat(), meta))
             elif frag.text().strip():
                 only = False
@@ -1059,11 +1266,13 @@ def _fix_images(doc, metas, font):
         if ln < 0:
             bf = cur.blockFormat()
             bf.setAlignment(Qt.AlignHCenter)
-            bf.setTopMargin(max(bf.topMargin(), 4))
-            bf.setBottomMargin(max(bf.bottomMargin(), 4))
+            bf.setTopMargin(max(bf.topMargin(), 8))
+            bf.setBottomMargin(max(bf.bottomMargin(), 8))
             cur.setBlockFormat(bf)
             continue
-        w, h, disp, fpx, _img = meta
+        w, h, disp, fpx, original = meta
+        if original:
+            doc._sdd_wide_formulas[pos] = original
         cur.setPosition(pos + ln, QTextCursor.KeepAnchor)
         nf = QTextImageFormat(im)
         nf.setWidth(w)
@@ -1086,14 +1295,19 @@ _SUB = dict(zip("0123456789+-=()aeoxijkmnpst", "₀₁₂₃₄₅₆₇₈₉�
 
 
 def _script(txt: str, table: dict, mark: str) -> str:
-    txt = txt.strip()
-    if txt and all(c in table for c in txt):
+    txt = (txt or '').strip()
+    if not txt:
+        return ''
+    if all(c in table for c in txt):
         return "".join(table[c] for c in txt)
     return mark + (txt if len(txt) <= 1 else f"({txt})" if not txt.isalnum() else txt)
 
 
+@lru_cache(maxsize=1024)
 def tex_to_plain(tex: str) -> str:
-    s = tex
+    if not any(ch in tex for ch in "\\_^{}"):
+        return tex.strip()
+    s = re.sub(r'(?<=\d)(?=\\(?:log|ln|exp|sin|cos|tan|lim)(?![a-zA-Z]))', ' ', tex)
     s = re.sub(r"\\begin\{(\w+\*?)\}(?:\{[^{}]*\})?(.*?)\\end\{\1\}",
                lambda m: "(" + re.sub(r"\s*\\\\\s*", "; ", m.group(2)).replace("&", " ").strip() + ")", s, flags=re.S)
     s = re.sub(r"\\(?:text|textrm|mathrm|mathbf|mathit|operatorname\*?|mathbb|mathcal|textbf|textit|mbox|boldsymbol)"
@@ -1129,3 +1343,13 @@ def to_plain(md: str) -> str:
         last = b
     out.append(md[last:])
     return "".join(out)
+
+
+def preview_text(md: str) -> str:
+    """卡片、悬浮预览和搜索摘要共用。去掉排版标记，保留公式中的运算符。"""
+    text = to_plain(md or "")
+    text = re.sub(r"(?m)^ {0,3}(?:#{1,6}|>)\s+", "", text)
+    text = re.sub(r"!?\[([^\[\]\n]*)\]\([^\n()]*\)", r"\1", text)
+    text = re.sub(r"`+|\*\*|(?<!\w)_+|(?<!_)_+(?!\w)", "", text)
+    text = re.sub(r"(?<!\w)\*([^*\n]+)\*(?!\w)", r"\1", text)
+    return " ".join(text.split())

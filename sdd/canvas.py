@@ -19,24 +19,28 @@
 """
 from __future__ import annotations
 
+from bisect import bisect_right
+from functools import lru_cache
 import math
 import os
 import re
 import time
 
-from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, QSize, Qt, QThreadPool, QTimer, Signal
 from PySide6.QtGui import (QAbstractTextDocumentLayout, QAction, QColor, QCursor, QFont, QFontMetricsF, QKeySequence,
                            QPainter, QPainterPath, QPalette, QPen, QPixmap, QPixmapCache, QPolygonF, QTextDocument,
-                           QTextCursor, QTextLayout, QTextOption, QTransform)
+                           QShortcut, QTextCursor, QTextLayout, QTextOption, QTransform)
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import (QApplication, QComboBox, QDialog, QDialogButtonBox, QFrame, QGraphicsItem, QGraphicsObject, QGraphicsPixmapItem,
                                QGraphicsScene, QGraphicsView, QHBoxLayout, QLabel, QLineEdit, QListWidget,
                                QListWidgetItem, QMenu, QPlainTextEdit, QPushButton, QSizePolicy, QSlider,
                                QToolButton, QVBoxLayout, QWidget)
 
-from . import layout, motion, theme
+from . import compositor, dxgi, layout, motion, theme
 from .ai import SYSTEM_CHAT, ChatImage
+from .find import FindPanel
 from .icons import IconButton, draw_icon, icon
+from .mathtex import extract, preview_text, selection_text, streaming_text
 from .qtutil import (ACCENT, CARD, CARD_EDGE, INK, MUTED, UNDERLINE, attachment_images, draw_strokes,
                      run_task, screen_at_cursor)
 from .store import DONE, DRAFT, ERROR, PENDING, STREAMING, ChainError, Stroke
@@ -55,12 +59,14 @@ ACT = 24           # 节点悬停动作的格子宽度（图标 16px + 留白）
 THUMB_H = 64       # 展开节点里缩略图的高度
 PROMPT_LINES = 3   # 展开节点里问题区最多显示几行（点一下看全文）
 PROMPT_CARD_LINES = 2
-SESSION_H = 114    # 会话头卡片高度（有"终端里已有 N 轮"那一行时再加 18）
+SESSION_H = 96     # 会话头卡片高度：标题栏 + 状态 + 目录
 CLICK_SLOP = 4     # 按下到松开移动不超过这么多像素 = 单击（缩略图 → 灯箱）
 PILL_H = 24        # 0.6.0 "提示词条"形态：一行，只有用户的提示词
 PILL_MAX_W = 300
 HUB_Y = 12         # 连线挂点：节点左边缘、距顶 12px（圆点形态就是圆心）。所有形态的挂点在同一高度
 PREVIEW_DELAY = 220
+FLUSH_MS = 60          # 流式回答的刷新间隔（最短）
+FLUSH_MAX_MS = 250
 BTW_RE = re.compile(r"^/btw(?:\s+(.*))?$", re.S | re.I)   # 输入框里的 /btw 问题：一次性旁问，不进主线
 
 # 节点上的悬停动作：key -> (图标, 中文名, 说明)
@@ -107,13 +113,6 @@ def _sep():
     return f
 
 
-def _plain(md: str) -> str:
-    from .mathtex import to_plain
-    s = to_plain(md or "")                                   # 公式 → 可读的纯文本近似（Tₖ、(a+b)/2）
-    s = re.sub(r"[`*>#]+|(?<!\w)_+|_+(?!\w)", "", s)
-    return re.sub(r"\s+", " ", s).strip()
-
-
 def _font(px=13, bold=False, weight=None):
     f = QFont()
     f.setPixelSize(px)
@@ -139,8 +138,11 @@ def _shadow(p: QPainter, r: QRectF, radius: float, lift: float = 1.0):
 
 
 def _surface(p: QPainter, r: QRectF, radius: float, edge: QColor, edge_w: float = 1.0, halo: bool = False,
-             lift: float = 1.0):
-    """卡片的底：投影 → 底色 → 顶部一条极淡的高光（深色主题，像玻璃的上沿）→ 描边 → 选中时外圈的光晕。"""
+             lift: float = 1.0, highlight: bool = None):
+    """卡片的底：投影 → 底色 → 顶部一条极淡的高光（深色主题，像玻璃的上沿）→ 描边 → 选中时外圈的光晕。
+    highlight 为 None 时按卡片高度决定要不要那条高光（九宫格的小样张要按目标卡片的高度来）。"""
+    if highlight is None:
+        highlight = r.height() > 30
     _shadow(p, r, radius, lift)
     if halo:
         p.setPen(QPen(theme.color("accent", 46), 5))
@@ -149,7 +151,7 @@ def _surface(p: QPainter, r: QRectF, radius: float, edge: QColor, edge_w: float 
     p.setPen(Qt.NoPen)
     p.setBrush(CARD)
     p.drawRoundedRect(r, radius, radius)
-    if theme.DARK and theme.SHADOW > 0 and r.height() > 30:
+    if theme.DARK and theme.SHADOW > 0 and highlight:
         p.save()
         clip = QPainterPath()
         clip.addRoundedRect(r, radius, radius)
@@ -162,14 +164,232 @@ def _surface(p: QPainter, r: QRectF, radius: float, edge: QColor, edge_w: float 
     p.drawRoundedRect(r.adjusted(edge_w / 2, edge_w / 2, -edge_w / 2, -edge_w / 2), radius, radius)
 
 
+# ---- 九宫格底板：动画中的卡片每帧都要画底板（投影 4 层 + 底色 + 描边，GPU 视口上每个圆角都要 CPU 三角化）。
+#      按设备像素画一张小样张，四个角原样贴、四条边和中间拉伸——拉伸的部分在每一层里都是直的，结果和直接画一样。
+_SURF_MARGIN = 13          # 卡片外沿到样张边的距离：最大一层投影向下伸出 11、光晕 4，再留 1 给抗锯齿
+_SURF_TILES: dict = {}
+
+
+def _surface_tile(radius, edge: QColor, edge_w, halo, lift, scale, highlight, phase, height=None):
+    """返回 (样张, 外沿, 左, 上, 右, 下)，都是设备像素。卡片四条边在目标上的小数部分 phase = (左, 上, 右, 下)
+    原样画进样张（卡片边落在 外沿 + 左相位 …），所以贴出来和直接画在同一处，悬停开始 / 结束时边框不会跳半个像素。
+    后四个是四角的宽 / 高（含外沿），中间留 2 像素给拉伸。
+    投影每层的弯曲部分：横向在卡片外沿往里 radius 以内，纵向上边 radius + 9、下边 radius 以内（见 _shadow 的偏移）。
+    height 不为 None：卡片太矮（提示词条、刚从小圆点长出来）放不下上下两块角，只做横向三段——整张高度不拉伸，
+    左右圆角原样贴，中间直边横向拉。这时返回的上 / 下为 0 作标记。"""
+    # 浮起 / 拿起进度是连续的：量化到 1/32 级（投影透明度每级差不到 1/255）就够顺滑，
+    # 否则悬停、拖动时每帧都是新样张，缓存永远不命中。
+    lift = round(lift * 32) / 32
+    if height is not None:
+        height = round(height * 16) / 16
+    key = (round(radius, 2), edge.rgba(), edge_w, halo, lift, round(scale, 3), highlight, phase,
+           theme.CARD.rgba(), theme.SHADOW, theme.DARK, height)
+    tile = _SURF_TILES.pop(key, None)
+    if tile is not None:
+        _SURF_TILES[key] = tile                 # 最近用过的排到最后
+        return tile
+    margin = math.ceil(_SURF_MARGIN * scale)
+    left = right = margin + math.ceil((radius + 1) * scale) + 1
+    fl, ft, fr, fb = phase
+    x0 = margin + fl
+    if height is not None:
+        w = left + 2 + right
+        y0 = margin + ft
+        h = int(math.ceil(y0 + height + margin + 1))
+        pm = QPixmap(w, h)
+        pm.fill(Qt.transparent)
+        with QPainter(pm) as q:
+            q.setRenderHint(QPainter.Antialiasing)
+            q.scale(scale, scale)
+            card = QRectF(x0 / scale, y0 / scale, (w - margin - 1 + fr - x0) / scale, height / scale)
+            _surface(q, card, radius, edge, edge_w, halo, lift, highlight)
+        if len(_SURF_TILES) >= 96:              # 浮起 / 悬停 / 形态过渡中每帧的样张都不同：只留最近的
+            _SURF_TILES.pop(next(iter(_SURF_TILES)))
+        tile = _SURF_TILES[key] = (pm, margin, left, 0, right, 0)
+        return tile
+    top = margin + math.ceil((radius + 10) * scale) + 1
+    bottom = margin + math.ceil((radius + 1) * scale) + 1
+    w, h = left + 2 + right, top + 2 + bottom
+    pm = QPixmap(w, h)
+    pm.fill(Qt.transparent)
+    y0 = margin + ft
+    with QPainter(pm) as q:
+        q.setRenderHint(QPainter.Antialiasing)
+        q.scale(scale, scale)
+        card = QRectF(x0 / scale, y0 / scale, (w - margin - 1 + fr - x0) / scale, (h - margin - 1 + fb - y0) / scale)
+        _surface(q, card, radius, edge, edge_w, halo, lift, highlight)
+    if len(_SURF_TILES) >= 96:              # 浮起 / 悬停 / 形态过渡中每帧的样张都不同：只留最近的
+        _SURF_TILES.pop(next(iter(_SURF_TILES)))
+    tile = _SURF_TILES[key] = (pm, margin, left, top, right, bottom)
+    return tile
+
+
+def _split_px(v: float):
+    """设备坐标 → (整数部分, 小数部分)，小数取到 1/16 像素（样张按相位缓存，太细会每帧都是新的）。"""
+    i = math.floor(v)
+    f = round((v - i) * 16) / 16
+    if f >= 1:
+        i, f = i + 1, 0.0
+    return i, f
+
+
+def _device_xform(dpr: float) -> QTransform:
+    """乘上 painter 自带的 DPR 缩放后恰好是单位矩阵（1/dpr·dpr 在浮点下不一定精确等于 1，差一点就会走慢路径）。"""
+    k = 1.0 / dpr
+    for _ in range(4):
+        if k * dpr == 1.0:
+            break
+        k = math.nextafter(k, 2.0 if k * dpr < 1.0 else 0.0)
+    return QTransform.fromScale(k, k)
+
+
+def _device_frame(p: QPainter):
+    """(场景 → 设备像素的变换, dpr)。只允许平移 + 等比缩放（节点不会旋转）；否则返回 None。"""
+    t = p.worldTransform()
+    if t.type() not in (QTransform.TxNone, QTransform.TxTranslate, QTransform.TxScale) or abs(t.m11() - t.m22()) > 1e-9 or t.m11() <= 0:
+        return None
+    dev = p.device()
+    dpr = dev.devicePixelRatioF() if dev is not None else 1.0
+    return t * QTransform.fromScale(dpr, dpr), dpr
+
+
+def _draw_surface(p: QPainter, r: QRectF, radius: float, edge: QColor, edge_w: float = 1.0, halo: bool = False,
+                  lift: float = 1.0):
+    """和 _surface 画出来一样，但用缓存的九宫格样张贴：每帧只是 9 次贴图。卡片太小或有旋转时退回直接画。"""
+    frame = _device_frame(p)
+    if frame is None or r.width() < 2 * radius + 4:
+        _surface(p, r, radius, edge, edge_w, halo, lift)
+        return
+    to_dev, dpr = frame
+    scale = to_dev.m11()
+    card = to_dev.mapRect(r)
+    (il, fl), (it, ft) = _split_px(card.left()), _split_px(card.top())
+    (ir, fr), (ib, fb) = _split_px(card.right()), _split_px(card.bottom())
+    short = r.height() < 2 * radius + 13
+    # 太矮的卡片（提示词条等）：上下角放不下，改成不纵向拉伸的横向三段
+    height = (ib + fb) - (it + ft) if short else None
+    pm, margin, left, top, right, bottom = _surface_tile(radius, edge, edge_w, halo, lift, scale, r.height() > 30,
+                                                         (fl, ft, fr, fb), height)
+    # 目标格线在整数设备像素上：四角 1:1 贴（不重采样，和直接画一样锐利），相邻格之间没有缝
+    x0, y0 = il - margin, it - margin
+    if short:
+        y3 = y0 + pm.height()
+        ys, sy = (y0, y3), (0, pm.height())
+    else:
+        x3, y3 = ir + 1 + margin, ib + 1 + margin
+        if x3 - x0 < left + right or y3 - y0 < top + bottom:
+            _surface(p, r, radius, edge, edge_w, halo, lift)
+            return
+        ys, sy = (y0, y0 + top, y3 - bottom, y3), (0, top, pm.height() - bottom, pm.height())
+    x3 = ir + 1 + margin
+    if x3 - x0 < left + right:
+        _surface(p, r, radius, edge, edge_w, halo, lift)
+        return
+    xs = (x0, x0 + left, x3 - right, x3)
+    sw, sh = pm.width(), pm.height()
+    sx = (0, left, sw - right, sw)
+    p.save()
+    p.setWorldTransform(_device_xform(dpr))
+    p.setRenderHint(QPainter.SmoothPixmapTransform, False)     # 拉伸的只是纯色 / 直线段，最近邻就够，也最快
+    for i in range(3):
+        for j in range(len(ys) - 1):
+            if xs[i + 1] > xs[i] and ys[j + 1] > ys[j]:
+                p.drawPixmap(QRect(xs[i], ys[j], xs[i + 1] - xs[i], ys[j + 1] - ys[j]), pm,
+                             QRect(sx[i], sy[j], sx[i + 1] - sx[i], sy[j + 1] - sy[j]))
+    p.restore()
+
+
+# ---- 分块快照：以前节点正文快照是一张 QPixmap，宽高被硬截到 4096 设备像素。4 倍设备比例下 1120×330 的卡片
+#      是 4480×1320：右边 384 列直接没有画（正文缺块）。现在按不超过 _SNAP_TILE 的块拼出来，不再裁切；
+#      总像素超过预算时等比降低清晰度（保留完整内容），而不是截断。
+_SNAP_TILE = 2048
+_SNAP_MAX_PIXELS = 12_000_000       # 约 48 MB / 张：极限放大时宁可稍糊一点，也不吃掉几百 MB 显存
+
+
+class _Tiles:
+    """按设备像素渲染的节点快照，分成若干块。每块额外带 1px 邻居边（贴图做平滑缩放时跨块不出现接缝），
+    实际绘制只取核心区域。tiles: [(核心 x, y, 块原点 x, y, 宽, 高, QPixmap)]，单位都是整张快照的设备像素。"""
+    __slots__ = ("width", "height", "tiles", "scale")
+
+    def __init__(self, width, height, tiles, scale=1.0):
+        self.width, self.height, self.tiles, self.scale = width, height, tiles, scale
+
+    def isNull(self):
+        return not self.tiles or self.width <= 0 or self.height <= 0
+
+    def __bool__(self):
+        return not self.isNull()
+
+
+def _fit_snapshot_scale(s: float, w: float, h: float) -> float:
+    """请求的清晰度 s 让快照超过像素预算时等比降低；内容一个像素都不裁。"""
+    if w <= 0 or h <= 0 or s <= 0:
+        return max(s, 1e-3)
+    if w * s * h * s <= _SNAP_MAX_PIXELS:
+        return s
+    return math.sqrt(_SNAP_MAX_PIXELS / (w * h))
+
+
+def _tiled_pixmap(w: int, h: int, scale: float, draw) -> _Tiles:
+    """把 w×h 设备像素的快照分块画出来。draw(q) 在整张快照的设备像素坐标系里作画。"""
+    tiles = []
+    for ty in range(0, h, _SNAP_TILE):
+        th = min(_SNAP_TILE, h - ty)
+        for tx in range(0, w, _SNAP_TILE):
+            tw = min(_SNAP_TILE, w - tx)
+            x0, y0 = max(0, tx - 1), max(0, ty - 1)
+            x1, y1 = min(w, tx + tw + 1), min(h, ty + th + 1)
+            pm = QPixmap(x1 - x0, y1 - y0)
+            if pm.isNull():
+                continue
+            pm.fill(Qt.transparent)
+            with QPainter(pm) as q:
+                q.setRenderHints(QPainter.Antialiasing | QPainter.TextAntialiasing | QPainter.SmoothPixmapTransform)
+                q.translate(-x0, -y0)
+                draw(q)
+            tiles.append((tx, ty, x0, y0, tw, th, pm))
+    return _Tiles(w, h, tiles, scale)
+
+
+def _draw_tiles_device(p: QPainter, tiles: _Tiles, x: int, y: int):
+    """1:1 设备像素贴图（不重采样）：快照左上角落在设备坐标 (x, y)，调用方已把世界变换设成设备像素。"""
+    for tx, ty, x0, y0, tw, th, pm in tiles.tiles:
+        p.drawPixmap(QRect(x + tx, y + ty, tw, th), pm, QRect(tx - x0, ty - y0, tw, th))
+
+
+def _draw_tiles_rect(p: QPainter, tiles: _Tiles, target: QRectF):
+    """把整张分块快照平滑贴进 target（快照整幅对应 target）。跨块取样用每块的 1px 邻居边，核心区域用裁剪分开。"""
+    if tiles.isNull():
+        return
+    sx = target.width() / tiles.width
+    sy = target.height() / tiles.height
+    for tx, ty, x0, y0, tw, th, pm in tiles.tiles:
+        core = QRectF(target.left() + tx * sx, target.top() + ty * sy, tw * sx, th * sy)
+        if x0 == tx and y0 == ty and pm.width() == tw and pm.height() == th:
+            p.drawPixmap(core, pm, QRectF(pm.rect()))
+            continue
+        full = QRectF(target.left() + x0 * sx, target.top() + y0 * sy, pm.width() * sx, pm.height() * sy)
+        p.save()
+        p.setClipRect(core, Qt.IntersectClip)
+        p.drawPixmap(full, pm, QRectF(pm.rect()))
+        p.restore()
+
+
+def _grab_clear(w: QWidget) -> QPixmap:
+    """小部件拍成透明底的图（只有它自己画的东西）。QWidget.grab() 会先铺一层窗口底色：
+    半透明的工具条拍出来再叠回画布上，底下的蒙版就成了两层。"""
+    from PySide6.QtGui import QRegion
+    dpr = w.devicePixelRatioF()
+    pm = QPixmap(math.ceil(w.width() * dpr), math.ceil(w.height() * dpr))
+    pm.setDevicePixelRatio(dpr)
+    pm.fill(Qt.transparent)
+    w.render(pm, QPoint(), QRegion(), QWidget.RenderFlag.DrawChildren)
+    return pm
+
+
 def _when(ts: float) -> str:
-    """角落里的时间：今天只写时刻，今年写月日，更早写年月日。完整时间在工具提示里。"""
-    t, now = time.localtime(ts), time.localtime()
-    if t[:3] == now[:3]:
-        return time.strftime("%H:%M", t)
-    if t.tm_year == now.tm_year:
-        return time.strftime("%m-%d %H:%M", t)
-    return time.strftime("%Y-%m-%d", t)
+    """角落里的时间（完整时间在工具提示里）。和列表、下拉项同一种写法。"""
+    return theme.corner_time(ts)
 
 
 CORNER_FONT_PX = 11
@@ -233,6 +453,119 @@ def _paint_steps(p: QPainter, steps, x: float, y: float, w: float, h: float = ST
     return y
 
 
+def _markdown_builder(text, font, color, width, dpr, spans, previous=None):
+    from .mathtex import apply_markdown
+    # Capture theme and font on the GUI thread. Preview and final layout must
+    # have identical cursor positions, including embedded math objects.
+    style = f"code{{background:{theme.CODE_HEX};}} a{{color:{theme.GLOSS_HEX};}}"
+
+    def create(preview=False, cancel=None):
+        doc = QTextDocument()
+        doc.setUndoRedoEnabled(False)
+        doc.setDefaultFont(font)
+        doc.setDefaultStyleSheet(style)
+        doc.setIndentWidth(18)
+        doc.setLayoutEnabled(False)
+        apply_markdown(doc, text, font.pixelSize(), color, dpr, max_w=width, spans=spans,
+                       preview=preview, cancel=cancel, previous_images=previous)
+        doc.setTextWidth(width + 2 * doc.documentMargin())
+        if not (cancel and cancel()):
+            doc.setLayoutEnabled(True)
+        return doc
+    return create
+
+
+_MARKUP = re.compile(r'`|\*\*|__|~~|\]\(|(?m:^[ ]{0,3}(?:#{1,6}|>|[-*+])\s)|(?<!\w)[*_]\S.+?[*_](?!\w)')
+_TABLE = re.compile(r'(?m)^ {0,3}\|.*\|[ \t]*$')
+SNIP_MAX_H = 96.0      # 卡片里回答开头最多这么高（一个行间公式算一行，但再高也只露出这么多）
+
+
+@lru_cache(maxsize=128)
+def _card_preview(prefix):
+    return preview_text(prefix)[:240]
+
+
+@lru_cache(maxsize=128)
+def _snippet_markdown(md: str, soft: int = 360, window: int = 240, hard: int = 1600) -> str:
+    """卡片只显示回答的开头。优先在段落、换行、句末处截断，不切开公式和代码块，排版结果和展开后的开头一致。"""
+    if len(md) <= soft:
+        return md
+    # 只扫描有机会显示的前缀。超长代码围栏在摘要内闭合，展开仍用原文。
+    truncated = len(md) > hard
+    md = md[:hard]
+    limit = min(hard, soft + window)
+    cut = -1
+    for stop in ("\n\n", "\n"):
+        cut = md.find(stop, soft, limit)
+        if cut >= 0:
+            break
+    if cut < 0:
+        m = re.compile(r"[。！？；.!?;](?=\s|$)|[。！？；]").search(md, soft, limit)
+        cut = m.end() if m else min(len(md), limit)
+    for a, b, _tex, _disp in extract(md[:min(len(md), cut + hard)]):
+        if a < cut < b:
+            cut = b
+    from .mathtex import _CODE
+    for code in _CODE.finditer(md):
+        if code.start() >= cut:
+            break
+        if code.end() > cut:
+            fence = code.group('fence')
+            if truncated and fence and code.end() == hard:
+                return md[:min(cut, hard - len(fence) - 1)].rstrip() + '\n' + fence
+            cut = code.end()
+    return md[:cut].rstrip()
+
+
+def _doc_lines_height(doc, lines: int, cap: float = math.inf) -> float:
+    """前 lines 行的高度（一个行间公式算一行），总在行的边界上截断：不超过 cap 的最后一行为止；
+    第一行本身就比 cap 高（大公式）时完整显示第一行，不把字切成半截。"""
+    margin = doc.documentMargin()
+    full = doc.size().height() - 2 * margin
+    layout = doc.documentLayout()
+    bottoms = []
+    block = doc.begin()
+    while block.isValid() and len(bottoms) < lines:
+        lay = block.layout()
+        if lay is not None and lay.lineCount():
+            top = layout.blockBoundingRect(block).top() - margin
+            for i in range(min(lay.lineCount(), lines - len(bottoms))):
+                line = lay.lineAt(i)
+                bottoms.append(top + line.y() + line.height())
+        block = block.next()
+    if not bottoms:
+        return min(cap, full)
+    fit = [b for b in bottoms if b <= cap + 0.5]
+    # 只露出一行标题、下面就是一个较高的行间公式时，把公式也露出来（最多 1.7 倍），否则卡片看不出回答的主体。
+    if len(fit) < len(bottoms) and len(fit) < 2 and bottoms[len(fit)] <= cap * 1.7:
+        fit.append(bottoms[len(fit)])
+    return min(full, fit[-1] if fit else bottoms[0])
+
+
+def _typeset(owner, create, ready):
+    gui_thread = owner.thread()
+
+    def refine(_progress, cancel):
+        if cancel():
+            return
+        doc = create(cancel=cancel)
+        if cancel():
+            return
+        doc.size()
+        doc.moveToThread(gui_thread)
+        return doc
+
+    return run_task(refine, ready, lambda _: ready(None), with_cancel=True, pool=owner.c.math_pool)
+
+
+def _document_selection(ctx, cursor):
+    if cursor.hasSelection():
+        sel = QAbstractTextDocumentLayout.Selection()
+        sel.cursor = cursor
+        sel.format.setBackground(theme.color('accent', 90))
+        ctx.selections = [sel]
+
+
 class _Para:
     """一段纯文本的手动排版（QTextLayout）。第一行可以比后面的行窄：给右上角的时间 / 状态让位，
     这样提示词能占住最上面一行，时间缩在角落里，不另起一行。"""
@@ -244,17 +577,22 @@ class _Para:
         self.font = QFont()
         self.width = self.first_width = 1.0
         self._lay = None
-        self._lines = []            # [(y, height, ascent, textStart)]
+        self._lines = []            # [(y, height, ascent, textStart, textLength)]
 
     def toPlainText(self) -> str:
         return self._text
 
     def set(self, text: str, font: QFont, width: float, first_width: float = None):
+        width = max(1.0, float(width))
+        first_width = max(1.0, float(width if first_width is None else first_width))
+        if (self._lay is not None and self._text == text and self.font == font
+                and self.width == width and self.first_width == first_width):
+            return
         self._text = text or ""
         self._shown = self._text.replace("\r\n", "\n").replace("\n", " ")
         self.font = QFont(font)
-        self.width = max(1.0, float(width))
-        self.first_width = max(1.0, float(width if first_width is None else first_width))
+        self.width, self.first_width = width, first_width
+        self._elision = None
         lay = QTextLayout(self._shown, self.font)
         opt = QTextOption()
         opt.setWrapMode(QTextOption.WrapAtWordBoundaryOrAnywhere)
@@ -279,13 +617,41 @@ class _Para:
     def line_top(self, i: int) -> float:
         return self._lines[i][0] if 0 <= i < len(self._lines) else 0.0
 
-    def position_at(self, point, max_lines=None):
-        count = self.line_count() if max_lines is None else min(max_lines, self.line_count())
-        for i in range(count):
-            line = self._lay.lineAt(i)
-            if point.y() < line.y() + line.height() or i == count - 1:
-                return line.xToCursor(point.x())
-        return 0
+    def line_at(self, y: float) -> int:
+        return max(0, bisect_right(self._lines, (y, math.inf)) - 1)
+
+    def display_line(self, index, max_lines=None, last_w=None):
+        """实际画出的行、行内光标到原文的偏移和可选终点，三者都按 Qt 的 UTF-16 坐标。"""
+        if max_lines is None or index != max_lines - 1 or max_lines >= len(self._lines):
+            line = self._lay.lineAt(index)
+            return line, 0, line.textStart() + line.textLength()
+        width = last_w if last_w is not None else (self.width if index else self.first_width)
+        y, _, _, start, _ = self._lines[index]
+        if self._elision is None or self._elision[:2] != (index, width):
+            # 换行仍占一个位置，不能折叠连续空白，否则鼠标选到的文字会偏移。
+            rest = self._shown.encode("utf-16-le")[start * 2:].decode("utf-16-le")
+            rest = rest.replace("\u2028", " ").replace("\t", " ")
+            shown = QFontMetricsF(self.font).elidedText(rest, Qt.ElideRight, max(1.0, width))
+            prefix = shown if shown == rest else shown.removesuffix("…")
+            length = len(prefix.encode("utf-16-le")) // 2
+            lay = QTextLayout(shown, self.font)
+            lay.setCacheEnabled(True)
+            lay.beginLayout()
+            line = lay.createLine()
+            line.setLineWidth(width)
+            line.setPosition(QPointF(0, y))
+            lay.endLayout()
+            self._elision = index, width, lay, start + length
+        return self._elision[2].lineAt(0), start, self._elision[3]
+
+    def position_at(self, point, max_lines=None, last_w=None):
+        if not self._lines:
+            return 0
+        index = self.line_at(point.y())
+        if max_lines is not None:
+            index = min(index, max_lines - 1)
+        line, offset, end = self.display_line(index, max_lines, last_w)
+        return min(end, offset + line.xToCursor(point.x()))
 
     def first_line_h(self) -> float:
         return self._lines[0][1] if self._lines else QFontMetricsF(self.font).height()
@@ -296,24 +662,28 @@ class _Para:
             return QFontMetricsF(self.font).height()
         return ls[-1][0] + ls[-1][1]
 
-    def draw(self, p: QPainter, pos: QPointF, color: QColor, max_lines: int = None, last_w: float = None):
+    def draw(self, p: QPainter, pos: QPointF, color: QColor, max_lines: int = None, last_w: float = None,
+             visible=None, selection=None):
         """画前 max_lines 行；放不下的时候最后一行用省略号收尾（宽度 last_w，默认整行宽）。"""
         if self._lay is None or not self._lines:
             return
         n = len(self._lines) if max_lines is None else max(1, min(max_lines, len(self._lines)))
-        cut = n < len(self._lines)
-        keep = n - 1 if cut else n
         p.save()
         p.setPen(color)
         p.setFont(self.font)
-        for y, _h, asc, start, ln in self._lines[:keep]:   # 每行都用 drawText：粗细和省略的那行一致
-            p.drawText(QPointF(pos.x(), pos.y() + y + asc), self._shown[start:start + ln].rstrip())
-        if cut:
-            y, _h, asc, start, _ln = self._lines[n - 1]
-            w = last_w if last_w is not None else (self.first_width if n == 1 else self.width)
-            rest = " ".join(self._shown[start:].replace(" ", " ").split())
-            txt = QFontMetricsF(self.font).elidedText(rest, Qt.ElideRight, max(1.0, w))
-            p.drawText(QPointF(pos.x(), pos.y() + y + asc), txt)
+        # Qt 的行起点按 UTF-16 计数。直接绘制排过的行，emoji 后面的换行与鼠标命中保持一致。
+        first, end = visible or (0, n)
+        for i in range(first, min(end, n)):
+            line, offset, limit = self.display_line(i, n, last_w)
+            if selection:
+                lo, hi = sorted(selection)
+                a = max(line.textStart(), lo - offset)
+                b = min(limit, hi) - offset
+                if a < b:
+                    x1, x2 = line.cursorToX(a)[0], line.cursorToX(b)[0]
+                    p.fillRect(QRectF(pos.x() + min(x1, x2), pos.y() + line.y(), abs(x2 - x1), line.height()),
+                               theme.color("accent", 90))
+            line.draw(p, pos)
         p.restore()
 
 
@@ -338,16 +708,21 @@ class NodeItem(QGraphicsObject):
         self._live_y = 0.0           # 卡片：进行中最新一步那一行的位置
         self.prompt_full = False
         self.prompt_elided = False
-        self._prompt_p = _Para()         # 提示词：最上面；第一行给右上角的时间让位
+        self._prompt_scroll = 0.0
+        self._prompt_limit = 0.0
+        self._prompt_p = _Para()
+        self._prompt_doc = self._prompt_key = self._prompt_task = None
         self._snip_p = _Para()           # 卡片里回答的开头（最多三行）
+        self._snip_doc = self._snip_key = self._snip_task = None   # 有公式 / Markdown 时排好的开头
         self._snip_col = MUTED
         self._body_top = HEADER          # 草稿：大图区（会滚动）从这里开始
         self._corner_rect = QRectF()     # 右上角时间 / 状态（悬停看完整时间）
         self._answer_doc = QTextDocument()
         self._answer_selection = QTextCursor(self._answer_doc)
-        self._answer_anchor = None
         self._prompt_selection = None
+        self._selecting_snip = False
         self._doc_key = None
+        self._math_task = None
         self._drag = None
         self._stroke = None
         self._vframe = {}            # 录屏附件 index -> 当前显示的帧
@@ -358,12 +733,18 @@ class NodeItem(QGraphicsObject):
         self._hover_t = 0.0          # 悬停浮起的进度 0..1（motion 驱动）
         self._lift_t = 0.0           # 拖动时"拿起来"的进度 0..1：略放大、投影更深（像 iOS 拖动图标）
         self._lifted = False
-        self._morph = None           # 形态切换时的外框过渡：(起始尺寸 QSize, 开始时刻, 是否接着上一段)
+        self._morph = None           # 形态切换时的外框过渡：(起始尺寸 QSize, 开始时刻, 内容是否淡入)
         self._laid_out = False
         self._br = None
         self._zoom_snap = None       # 缩放过程中的整张快照（View._begin_zoom_cache）
-        self._morph_snap = None      # 形态过渡中最终内容的快照：(键, 包围盒, 图)
+        self._morph_snap = None      # 不含底板的正文快照：(键, 原点像素 x, y, 图, 底板参数)，见 _content_snapshot
+        self._record_surface = None  # 拍正文快照时收集 _surf 的参数（底板改由九宫格按当前浮起程度画）
+        self._record_gpu = None      # 0.9 合成器：_paint_layer 收集底板参数，交给着色器画
+        self._rev = 0                # 内容版本：每次 update() 加一，合成器据此重画内容图
+        self._record_live = None     # 拍正文快照时收集随画布状态变的小部件（挂点圆点、悬停动作条）
+        self._snap_look = False      # 正文没变、只有选中 / 当前路径变了：重画时复用正文快照，只换底板和动态部件
         self._hover_anim = False     # 悬停浮起的过渡中（交叉淡入两张快照）
+        self._lifting = False
         self._hover_snaps = None     # (键, 包围盒, 浮起前, 浮起后)
         self._last_layout = None     # 上次 relayout 时的 _layout_key / _look_key（set_mode 据此跳过没变的节点）
         self._last_look = None
@@ -390,6 +771,9 @@ class NodeItem(QGraphicsObject):
         if self.is_head():
             m = "card"
         if m != self.mode:
+            self._cancel_math()
+            self._reset_prompt_doc()
+            self.clear_text_selection()
             self.mode = m
             self.scroll = 0
         # 选中一个节点时 refresh_modes 会对所有节点调这里。以前每个都 relayout + update：51 张卡片的缓存图全部作废重画，
@@ -400,16 +784,20 @@ class NodeItem(QGraphicsObject):
             look = self._look_key()
             if look != self._last_look:
                 self._last_look = look
-                self.update()
+                self._look_update()
             return
         self.relayout()
 
     def _layout_key(self):
-        """relayout 的全部输入；会话节点（状态随终端变）返回 None = 总是重排。"""
+        """会话头、排队和运行中的轮次依赖终端的实时状态。已完成的历史可以复用排版。"""
         n = self.node
-        if self.is_head() or n.session_id:
+        if self.is_head() or (n.session_id and n.status not in (DONE, ERROR)):
             return None
-        return (self.mode, n.w, n.h, n.prompt, n.answer, n.status, n.origin, len(n.attachments),
+        steps = None
+        if self.mode == "open" and self.process():
+            steps = (self.process_label(), self._process_steps() if self.show_process else None)
+        return (self.mode, n.w, n.h, n.prompt, n.answer, n.status, n.origin, n.session_id, n.created, steps,
+                tuple(a.capture_id for a in n.attachments),
                 theme.NAME, self.prompt_full, round(self.c.devicePixelRatioF(), 3))
 
     def _look_key(self):
@@ -417,57 +805,326 @@ class NodeItem(QGraphicsObject):
         n = self.node
         c = self.c
         return (c.selected_id == n.id, n.id in c.picked, c.on_active_path(n.id), c.carry is None,
-                len(c.store.children(n.id)))
+                c._children.get(n.id))
+
+    def _reset_prompt_doc(self):
+        if self._prompt_task is not None:
+            self._prompt_task.cancel()
+        self._prompt_doc = self._prompt_key = self._prompt_task = None
+
+    def _cancel_math(self):
+        if self._snip_task is not None:
+            self._snip_task.cancel()
+            self._snip_task = None
+            self._snip_key = None
+        if self._math_task is not None:
+            self._math_task.cancel()
+            self._math_task = None
+            self._doc_key = None
 
     def _update_docs(self, inner):
-        n = self.node
-        key = (n.prompt, n.answer, inner, theme.NAME, n.status == ERROR)
-        if key != self._doc_key:
+        answer = self.node.answer or ""
+        spans = None
+        if self.node.status == STREAMING:
+            spans = extract(answer)
+            answer = streaming_text(answer, spans)
+        dpr = max(3.0, self.c.devicePixelRatioF())
+        key = (answer, inner, theme.NAME, self.node.status == ERROR, dpr)
+        old = self._doc_key
+        if key == old:
+            return
+        # 仅宽度变化且公式无需缩放时，交给 Qt 换行，保留原文档和选区。
+        if (old and old[0] == answer and old[2:] == key[2:]
+                and self._answer_doc._sdd_formula_width <= min(old[1], inner)):
             self._doc_key = key
-            self._answer_doc.setDefaultFont(_font(13))
-            self._answer_doc.setDefaultStyleSheet(f"code{{background:{theme.CODE_HEX};}} a{{color:{theme.GLOSS_HEX};}}")
-            self._answer_doc.setIndentWidth(18)          # 列表缩进：Qt 默认 40px 太宽
-            from .mathtex import apply_markdown
-            dpr = max(2.0, self.c.devicePixelRatioF())           # 画布可以放大：公式按 2 倍以上的清晰度画
-            apply_markdown(self._answer_doc, n.answer or "", 13,
-                           theme.ERR_TEXT if n.status == ERROR else INK, dpr, max_w=inner)
-            self._answer_selection = QTextCursor(self._answer_doc)
-            self._answer_anchor = None
-            # 文档自带的页边距画的时候抵掉（见 _answer_margin），这样回答和提示词左边对齐
             self._answer_doc.setTextWidth(inner + 2 * self._answer_doc.documentMargin())
+            return
+
+        self._cancel_math()
+        self._doc_key = key
+        appending = old is not None and answer.startswith(old[0].removesuffix("…"))
+        previous = self._answer_doc._sdd_formula_images if appending and key[1:] == old[1:] else None
+        if spans is None:
+            spans = extract(answer)
+        font = _font(13)
+        color = QColor(theme.ERR_TEXT if self.node.status == ERROR else INK)
+        create = _markdown_builder(answer, font, color, inner, dpr, spans, previous)
+
+        # 首次加载数学字体和长回答里几百个公式都可能阻塞界面。先显示正文，在后台独立精排。
+        self._install_doc(create(preview=bool(spans)), keep=appending)
+        if not self._answer_doc._sdd_pending_math:
+            return
+
+        def ready(doc):
+            if self._doc_key is not key:
+                return
+            self._math_task = None
+            if doc is None or not self.split:
+                return
+            # 文字和公式占位符的顺序一致。稳定当前阅读处，而非保留旧的像素偏移。
+            pos = self._reading_position()
+            old_y = self._line_y(pos) if pos >= 0 else 0
+            self._install_doc(doc, keep=True)
+            if pos >= 0:
+                delta = self._line_y(pos) - old_y
+                self.scroll += delta
+                if motion.ticker().has(("scroll", id(self))) and not self._scroll_prompt:
+                    self._scroll_target += delta
+            self.relayout()
+            self.c.reposition_overlays()
+
+        self._math_task = _typeset(self, create, ready)
+
+    def _reading_position(self):
+        cur = self._answer_selection
+        if cur.hasSelection():
+            for pos in (cur.position(), cur.anchor()):
+                y = self._line_y(pos) - self._answer_margin() - self.scroll
+                if 0 <= y < self.answer_view_h():
+                    return pos
+        return self._answer_position(self.answer_rect().center()) if self.scroll > 0 else -1
+
+    def _line_y(self, pos, doc=None):
+        if doc is None:
+            doc = self._answer_doc
+        block = doc.findBlock(pos)
+        rect = doc.documentLayout().blockBoundingRect(block)
+        line = block.layout().lineForTextPosition(pos - block.position())
+        return rect.top() + line.y() + line.height() / 2 if line.isValid() else rect.center().y()
+
+    def _install_doc(self, doc, keep):
+        cur = self._answer_selection
+        dragging = self._drag and self._drag[0] == "select_answer"
+        restore = keep and (cur.hasSelection() or dragging) and cur.selectionEnd() < doc.characterCount()
+        if restore:
+            anchor, position, selected = cur.anchor(), cur.position(), cur.selectedText()
+        self._answer_doc = doc
+        self._answer_selection = QTextCursor(doc)
+        # 追加的 Markdown 可能闭合前面的公式或代码块。只在原有选区仍然对应同一段时恢复。
+        if restore:
+            self._answer_selection.setPosition(anchor)
+            self._answer_selection.setPosition(position, QTextCursor.KeepAnchor)
+            if self._answer_selection.selectedText() == selected:
+                return
+            self._answer_selection.clearSelection()
+        if dragging:
+            self._end_text_drag()
 
     def _answer_margin(self) -> float:
         return self._answer_doc.documentMargin()
 
-    def _answer_position(self, pos):
+    def _answer_position(self, pos, accuracy=Qt.FuzzyHit):
         ar = self.answer_rect()
         m = self._answer_margin()
         point = QPointF(pos.x() - ar.left() + m, pos.y() - ar.top() + self.scroll + m)
-        return self._answer_doc.documentLayout().hitTest(point, Qt.FuzzyHit)
+        return self._answer_doc.documentLayout().hitTest(point, accuracy)
 
-    def _copy_answer_selection(self):
-        cur = self._answer_selection
-        if not cur.hasSelection():
+    def _end_text_drag(self):
+        if self._drag and self._drag[0] in ("select_answer", "select_prompt"):
+            self._drag = None
+            motion.ticker().remove(("select", id(self)))
+
+    def _prompt_view(self):
+        if self.prompt_full and self.prompt_elided:
+            return self._prompt_rect.adjusted(0, 0, 0, -20)
+        return self._prompt_rect
+
+    def _selection_doc(self):
+        """拖选所在的排版文档：卡片里排好的回答开头，或展开时的富文本提示词；纯文字时为 None。"""
+        if self._selecting_snip:
+            return self._snip_doc
+        return self._prompt_doc
+
+    def _prompt_end(self):
+        doc = self._selection_doc()
+        if doc is not None:
+            if doc is self._snip_doc:
+                # 只到卡片里露出来的最后一个字，Ctrl+A 不会选中看不见的部分。
+                m = doc.documentMargin()
+                hit = doc.documentLayout().hitTest(QPointF(doc.textWidth(), self._snip_height() + m - 1),
+                                                   Qt.FuzzyHit)
+                return max(0, hit if hit >= 0 else doc.characterCount() - 1)
+            return doc.characterCount() - 1
+        return len(self._selection_para()[0]._shown.encode('utf-16-le')) // 2
+
+    def _prompt_cursor(self):
+        cur = QTextCursor(self._selection_doc())
+        a, b = self._prompt_selection
+        cur.setPosition(a)
+        cur.setPosition(b, QTextCursor.KeepAnchor)
+        return cur
+
+    def _prompt_position(self, pos, accuracy=Qt.FuzzyHit):
+        if not self.split:
+            para, area, limit = self._selection_para()
+            if self._selecting_snip and self._snip_doc is not None:
+                doc = self._snip_doc
+                m = doc.documentMargin()
+                if pos.y() < area.top():
+                    return 0
+                if pos.y() > area.bottom():
+                    return self._prompt_end()
+                hit = doc.documentLayout().hitTest(pos - area.topLeft() + QPointF(m, m), accuracy)
+                return max(0, hit) if accuracy == Qt.FuzzyHit else hit
+            return para.position_at(pos - area.topLeft(), limit)
+        area = self._prompt_view()
+        if pos.y() < area.top() and self._prompt_scroll <= 0:
+            return 0
+        if pos.y() > area.bottom() and self.prompt_full and self._prompt_scroll >= self._prompt_limit:
+            return self._prompt_end()
+        y = max(area.top(), min(area.bottom() - 1, pos.y()))
+        point = QPointF(pos.x() - area.left(), y - area.top() + self._prompt_scroll)
+        if self._prompt_doc is not None:
+            m = self._prompt_doc.documentMargin()
+            hit = self._prompt_doc.documentLayout().hitTest(point + QPointF(m, m), accuracy)
+            return max(0, hit) if accuracy == Qt.FuzzyHit else hit
+        return self._prompt_p.position_at(point, None if self.prompt_full else PROMPT_LINES,
+                                          area.width() - self._more_width)
+
+    def clear_text_selection(self):
+        self._end_text_drag()
+        if self._prompt_selection is not None or self._answer_selection.hasSelection():
+            self._prompt_selection = None
+            self._selecting_snip = False
+            self._answer_selection.clearSelection()
+            self.update()
+
+    def _extend_selection(self, pos):
+        if self._prompt_selection is not None:
+            hit = self._prompt_position(pos)
+            if self._prompt_selection[1] != hit:
+                self._prompt_selection = self._prompt_selection[0], hit
+                self.update(self._selection_para()[1])
             return
-        # QTextDocument stores images as object replacement characters. Copy the
-        # original TeX instead, so a selected formula remains usable elsewhere.
-        from .mathtex import formula_sources
-        sources = formula_sources(self._answer_doc)
-        text = cur.selectedText()
-        if '\ufffc' in text:
-            start = cur.selectionStart()
-            parts = text.split('\ufffc')
-            result = [parts[0]]
-            pos = start
-            for before, after in zip(parts, parts[1:]):
-                pos += len(before.encode("utf-16-le")) // 2
-                cursor = QTextCursor(self._answer_doc)
-                cursor.setPosition(pos)
-                cursor.setPosition(pos + 1, QTextCursor.KeepAnchor)
-                result.extend((sources.get(cursor.charFormat().toImageFormat().name(), ''), after))
-                pos += 1
-            text = ''.join(result)
-        QApplication.clipboard().setText(text.replace('\u2029', '\n').replace('\u2028', '\n'))
+        ar = self.answer_rect()
+        top = pos.y() < ar.top()
+        bottom = pos.y() > ar.bottom()
+        if top and self.scroll <= 0:
+            hit = 0
+        elif bottom and self.scroll >= self._answer_h - ar.height():
+            hit = self._answer_doc.characterCount() - 1
+        else:
+            y = max(ar.top() + 1, min(ar.bottom() - 1, pos.y()))
+            hit = self._answer_position(QPointF(pos.x(), y))
+        if hit >= 0 and hit != self._answer_selection.position():
+            self._answer_selection.setPosition(hit, QTextCursor.KeepAnchor)
+            self.update(ar)
+
+    def _scroll_selection(self, _now, dt):
+        if not self._drag or not self.isVisible() or not self.c.isVisible():
+            return False
+        pos = self._drag[1]
+        prompt = self._drag[0] == "select_prompt"
+        ar = self._prompt_view() if prompt else self.answer_rect()
+        distance = pos.y() - max(ar.top(), min(ar.bottom(), pos.y()))
+        if not distance:
+            return False
+        speed = math.copysign(min(1400, 80 + abs(distance) * 12), distance)
+        limit = self._prompt_limit if prompt else max(0.0, self._answer_h - ar.height())
+        offset = self._prompt_scroll if prompt else self.scroll
+        offset = max(0.0, min(limit, offset + dt * speed))
+        if prompt:
+            self._prompt_scroll = offset
+        else:
+            self.scroll = offset
+        self._extend_selection(pos)
+        self.update(ar.adjusted(0, 0, 10, 0))
+        return 0 < offset < limit
+
+    def sceneEvent(self, event):
+        if event.type() == QEvent.UngrabMouse:
+            self._end_text_drag()
+        return super().sceneEvent(event)
+
+    def _snippet_rect(self):
+        if self.mode == 'card' and not self.is_head() and self.node.answer and self.node.status != PENDING:
+            return QRectF(PAD, self._snip_y, self._snip_p.width, self._snip_height())
+        return QRectF()
+
+    def _card_text_at(self, pos, para, area, limit):
+        if not area.contains(pos):
+            return False
+        local = pos - area.topLeft()
+        index = min(limit - 1, para.line_at(local.y()))
+        line, _, _ = para.display_line(index, limit)
+        return line.naturalTextRect().adjusted(-3, -1, 3, 1).contains(local)
+
+    def _prompt_at(self, pos):
+        if not self.node.prompt or self.is_head():
+            return False
+        if self.mode == 'card':
+            return self._card_text_at(pos, self._prompt_p, self._prompt_rect, PROMPT_CARD_LINES)
+        return self._prompt_rect.contains(pos)
+
+    def _snippet_at(self, pos):
+        if self._snip_doc is not None and self.mode == 'card':
+            area = self._snippet_rect()
+            if not area.contains(pos):
+                return False
+            m = self._snip_doc.documentMargin()
+            return self._snip_doc.documentLayout().hitTest(pos - area.topLeft() + QPointF(m, m), Qt.ExactHit) >= 0
+        return self._card_text_at(pos, self._snip_p, self._snippet_rect(), 3)
+
+    def _selection_para(self):
+        if self._selecting_snip:
+            return self._snip_p, self._snippet_rect(), 3
+        limit = PROMPT_CARD_LINES if self.mode == 'card' else (None if self.prompt_full else PROMPT_LINES)
+        return self._prompt_p, self._prompt_rect, limit
+
+    def selected_text(self):
+        if self._prompt_selection is not None:
+            if self._selection_doc() is not None:
+                return selection_text(self._prompt_cursor())
+            a, b = sorted(self._prompt_selection)
+            raw = self._selection_para()[0].toPlainText().replace("\r\n", "\n").encode("utf-16-le")
+            return raw[2 * a:2 * b].decode("utf-16-le")
+        if self._answer_selection.hasSelection():
+            return selection_text(self._answer_selection)
+        return ""
+
+    def highlight_match(self, query):
+        """定位已经选定的搜索结果。只为这一张卡片查排版后的文档和公式。"""
+        from .mathtex import find_formula
+        self.clear_text_selection()
+        prompt = self._prompt_doc
+        if prompt is None:
+            prompt = QTextDocument()
+            prompt.setPlainText(self._prompt_p.toPlainText())
+        for term in dict.fromkeys([query, *query.split()]):
+            cursor = prompt.find(term)
+            if cursor.isNull():
+                cursor = find_formula(prompt, term)
+            if not cursor.isNull():
+                self._prompt_selection = (cursor.anchor(), cursor.position())
+                if self.prompt_elided and not self.prompt_full:
+                    self.prompt_full = True
+                    self.c.refresh_modes()
+                motion.ticker().remove(("scroll", id(self)))
+                if self._prompt_limit:
+                    if self._prompt_doc is not None:
+                        center = self._line_y(cursor.selectionStart(), prompt) - prompt.documentMargin()
+                    else:
+                        line = self._prompt_p._lay.lineForTextPosition(cursor.selectionStart())
+                        center = line.y() + line.height() / 2
+                    self._prompt_scroll = max(0.0, min(self._prompt_limit, center - self._prompt_view().height() / 2))
+                break
+            doc = self._answer_doc
+            cursor = doc.find(term)
+            if cursor.isNull():
+                cursor = find_formula(doc, term)
+            if not cursor.isNull():
+                motion.ticker().remove(("scroll", id(self)))
+                self._answer_selection = cursor
+                y = self._line_y(cursor.selectionStart())
+                limit = self._answer_h - self.answer_view_h()
+                self.scroll = max(0.0, min(limit, y - self._answer_margin() - self.answer_view_h() / 2))
+                break
+        else:
+            return
+        self.setFlag(QGraphicsItem.ItemIsFocusable, True)
+        self.c.view.setFocus()
+        self.setFocus()
+        self.update()
 
     # ------------------------------------------------------------ 工作过程（0.6.6）
     def running(self) -> bool:
@@ -493,11 +1150,14 @@ class NodeItem(QGraphicsObject):
         label, _ = self._status()
         lv = self.live()
         since = lv.get("since") or self.node.meta.get("sent_at") or self.node.meta.get("started")
-        parts = [label.rstrip("…")]
+        parts = []
         if since and self.node.meta.get("delivered"):
             parts.append(_fmt_secs(time.time() - since))
         if lv.get("n"):
             parts.append(f"{lv['n']} 步")
+        # "运行中"已在右上角标里；只有在等确认、滚动这类需要你注意的状态时才写出来
+        if label.rstrip("…") != "运行中" or not parts:
+            parts.insert(0, label.rstrip("…"))
         return " · ".join(parts)
 
     def process_label(self) -> str:
@@ -522,6 +1182,8 @@ class NodeItem(QGraphicsObject):
         return INK if self.node.prompt else MUTED
 
     def relayout(self):
+        if self.c._preview_for is self and self.c._formula_pos is not None:
+            self.c.drop_preview(self)
         self.prepareGeometryChange()
         before = (QSize(self._size), self.mode)
         n = self.node
@@ -529,10 +1191,11 @@ class NodeItem(QGraphicsObject):
         self._thumb_rects = []
         self._corner_rect = QRectF()
         self.split = False
+        self._prompt_rect = QRectF()
+        if self._selecting_snip and self.mode != 'card':
+            self.clear_text_selection()
         if self.is_head():
-            ses = self.session()
-            extra = 18 if ses is not None and ses.attached_turns and not self.c.store.children(n.id) else 0
-            self._size = QSize(CARD_W + 40, SESSION_H + extra)
+            self._size = QSize(CARD_W + 40, SESSION_H)
         elif self.mode == "dot":
             self._size = QSize(24, 24)
         elif self.mode == "prompt":
@@ -548,18 +1211,19 @@ class NodeItem(QGraphicsObject):
                 self._relayout_draft(w, inner)
             else:
                 self._relayout_split(w, inner)
+        self._br = None
         self.update()
         self._last_layout = self._layout_key()
         self._last_look = self._look_key()
         if (self._size, self.mode) != before:
-            self.c.view.bg_dirty()              # 连线跟着挂点和外框走；流式回答只改文字时不用重画背景
+            self.c.view.bg_dirty((n.id,))       # 连线跟着挂点和外框走；流式回答只改文字时不用重画背景
             if self._laid_out:                  # 第一次排版（刚建出来）不做过渡
                 self.c.motion_resized(self, before[0])
         self._laid_out = True
 
     def pill_text(self) -> str:
         n = self.node
-        t = " ".join((n.prompt or "").split())
+        t = preview_text(n.prompt)
         if not t:
             t = "（只有图）" if n.attachments else "（空）"
         return ("⑂ " if n.origin == "fork" else "") + t
@@ -588,6 +1252,8 @@ class NodeItem(QGraphicsObject):
                 return ic, "待发送", theme.ACCENT
             return ic, ("运行中" if n.meta.get("live") or n.meta.get("delivered") else "发送中"), UNDERLINE
         if self.c.store.is_queued(n):
+            if "compose" in n.meta:
+                return ic, "待保存", ACCENT
             ses = self.session()
             return ic, ("已暂停" if ses is not None and ses.queue_paused else "排队"), \
                 (theme.DANGER if ses is not None and ses.queue_paused else ACCENT)
@@ -613,8 +1279,57 @@ class NodeItem(QGraphicsObject):
         return "\n".join(parts)
 
     def _set_prompt(self, inner, font, corner=True):
+        text = self._prompt_text()
         cw = _corner_width(self._corner()) + CORNER_GAP if corner else 0
-        self._prompt_p.set(self._prompt_text(), font, inner, inner - cw)
+        width = max(60, inner - cw)
+        dpr = max(3.0, self.c.devicePixelRatioF())
+        key = (text, width, theme.NAME, dpr, self.split, font.toString())
+        if key == self._prompt_key:
+            return
+        if not self._prompt_key or text != self._prompt_key[0] or self.split != self._prompt_key[4]:
+            if self._prompt_selection is not None and not self._selecting_snip:
+                self.clear_text_selection()
+            self._prompt_scroll = 0.0
+        self._reset_prompt_doc()
+        self._prompt_key = key
+        spans = extract(text)
+        markup = spans or _MARKUP.search(text)
+        if not self.split or not markup:
+            self._prompt_p.set(preview_text(text) if markup else text, font, inner, width)
+            return
+        create = _markdown_builder(text, _font(14, weight=QFont.DemiBold), QColor(INK), width, dpr, spans)
+        self._prompt_doc = create(preview=bool(spans))
+        if self._prompt_doc._sdd_pending_math:
+            def ready(doc):
+                if self._prompt_key is not key:
+                    return
+                self._prompt_task = None
+                if doc is not None and self.node.prompt == text:
+                    self._prompt_doc = doc
+                    self.relayout()
+                    self.c.reposition_overlays()
+
+            self._prompt_task = _typeset(self, create, ready)
+
+    def _prompt_heights(self):
+        doc = self._prompt_doc
+        if doc is None:
+            return self._prompt_p.height(), self._prompt_p.height(PROMPT_LINES)
+        margin = doc.documentMargin()
+        full = doc.size().height() - 2 * margin
+        # Stop at a line boundary. Count a display equation as one line.
+        block = doc.begin()
+        remaining = PROMPT_LINES
+        while block.isValid():
+            rect = doc.documentLayout().blockBoundingRect(block)
+            lay = block.layout()
+            if lay.lineCount() >= remaining:
+                line = lay.lineAt(remaining - 1)
+                bottom = rect.top() + line.y() + line.height() - margin
+                return full, min(full, bottom) if block.next().isValid() or lay.lineCount() > remaining else full
+            remaining -= lay.lineCount()
+            block = block.next()
+        return full, full
 
     def _relayout_card(self):
         """卡片：提示词（最多两行，第一行右边是时间）/ 一张图 / 回答开头（最多三行）。高度按内容。"""
@@ -633,26 +1348,83 @@ class NodeItem(QGraphicsObject):
             y += th
         label, col = self._status()
         if n.answer and n.status != PENDING:
-            snip, self._snip_col = _plain(n.answer)[:240], (theme.ERR_TEXT if n.status == ERROR else MUTED)
+            snip, self._snip_col = _card_preview(n.answer[:1600]), (theme.ERR_TEXT if n.status == ERROR else MUTED)
         elif n.status == DONE:
             snip, self._snip_col = "", MUTED
         else:
             snip, self._snip_col = label, col
+        if self._selecting_snip and self._snip_p.toPlainText() != snip:
+            self.clear_text_selection()
         self._snip_p.set(snip, _font(12), inner)
+        self._update_snip_doc(n.answer if n.answer and n.status != PENDING else "", inner)
         self._snip_y = y + 6
         if snip:
-            y = self._snip_y + self._snip_p.height(3)
+            y = self._snip_y + self._snip_height()
         if self.running():
             self._live_y = y + 2            # 进行中：再留一行给最新一步（固定一行，更新时不重新排版）
             y += STEP_H + 2
         self._size = QSize(CARD_W, int(math.ceil(y + PAD)))
+
+    def _update_snip_doc(self, answer, inner):
+        """卡片里回答的开头：有公式或 Markdown 时和展开时一样排版（公式是排好的图，不是 T_k 这样的近似），
+        可以拖选、复制出原文。纯文字仍用轻量的 _Para。"""
+        md = _snippet_markdown(answer[:1601])
+        spans = extract(md) if md else []
+        if not spans and not _MARKUP.search(md) and not _TABLE.search(md):
+            md = ''
+        if md and self.node.status == STREAMING:
+            md = streaming_text(md, spans)
+            spans = extract(md)
+        dpr = max(3.0, self.c.devicePixelRatioF())
+        key = (md, inner, theme.NAME, self.node.status == ERROR, dpr)
+        old = self._snip_key
+        if key == old:
+            return
+        if self._snip_task is not None:
+            self._snip_task.cancel()
+            self._snip_task = None
+        if self._selecting_snip:
+            self.clear_text_selection()
+        self._snip_key = key
+        if not md:
+            self._snip_doc = None
+            return
+        # 流式输出时已经排好的公式直接复用，不必每来一段字就重排一遍。
+        previous = (self._snip_doc._sdd_formula_images
+                    if self._snip_doc is not None and old is not None and old[1:] == key[1:] else None)
+        create = _markdown_builder(md, _font(12), QColor(self._snip_col), inner, dpr, spans, previous)
+        self._snip_doc = create(preview=bool(spans))
+        if not self._snip_doc._sdd_pending_math:
+            return
+
+        def ready(doc):
+            if self._snip_key is not key:
+                return
+            self._snip_task = None
+            if doc is not None:
+                # 同一 Markdown 的预排与精排共用 UTF-16 位置，只替换公式图像。
+                if self._selecting_snip and self._snip_doc.toRawText() != doc.toRawText():
+                    self.clear_text_selection()
+                self._snip_doc = doc
+                if self.mode == "card":
+                    self.relayout()
+                    self.c.reposition_overlays()
+
+        self._snip_task = _typeset(self, create, ready)
+
+    def _snip_height(self) -> float:
+        doc = self._snip_doc
+        if doc is None:
+            return self._snip_p.height(3)
+        return _doc_lines_height(doc, 3, SNIP_MAX_H)
 
     def _relayout_draft(self, w, inner):
         """草稿：提示词（如果有）在最上面，下面是大图（用来圈画，可以滚动）。"""
         n = self.node
         if n.prompt:
             self._set_prompt(inner, _font(14, True))
-            top = TOP + self._prompt_p.height(PROMPT_LINES) + 10
+            self._prompt_rect = QRectF(PAD, TOP, inner, self._prompt_p.height(PROMPT_LINES))
+            top = self._prompt_rect.bottom() + 10
         else:
             top = HEADER                     # 没有提示词：顶上一条状态（"草稿"）
         self._body_top = top
@@ -678,14 +1450,22 @@ class NodeItem(QGraphicsObject):
         self._img_rects = []
         self._set_prompt(inner, _font(14, True))
         y = TOP
-        self.prompt_elided = self._prompt_p.line_count() > PROMPT_LINES
-        full = self._prompt_p.height()
+        full, short = self._prompt_heights()
+        if self._prompt_doc is not None:
+            short = min(short, max(100.0, min(240.0, n.h * 0.4)))
+        self.prompt_elided = full > short
+        self._more_width = QFontMetricsF(_font(11, True)).horizontalAdvance("全文") + 10 if self.prompt_elided else 0
+        self._prompt_limit = 0.0
         if not self.prompt_elided:
             ph = full
         elif self.prompt_full:
-            ph = full + 20                     # 下面留一行给"收起"
+            # 几百行的终端指令也只占一块阅读区，回答和收起按钮始终在卡片内。
+            visible = min(full, max(120.0, min(360.0, n.h * 0.45)))
+            self._prompt_limit = full - visible
+            ph = visible + 20
         else:
-            ph = self._prompt_p.height(PROMPT_LINES)
+            ph = short
+        self._prompt_scroll = min(self._prompt_scroll, self._prompt_limit)
         self._prompt_rect = QRectF(PAD, y, inner, ph)
         y += ph + 10
         x = PAD
@@ -734,35 +1514,49 @@ class NodeItem(QGraphicsObject):
         return int(min(THUMB_MAX, pm.height() * (CARD_W - 2 * PAD) / max(1, pm.width())))
 
     def prepareGeometryChange(self):
-        self._br = None                          # 外框要变：缓存的包围盒作废
+        # Qt 在这里还会查询旧的包围盒，等它用完了再作废。
         super().prepareGeometryChange()
+        self._br = None
 
     def boundingRect(self):
         # Qt 每帧会问很多次（51 个节点时每帧 200 多次）：算好的缓存起来，prepareGeometryChange 时作废
-        br = self._br
-        if br is not None and br[0] == (self._size, self.drop_hint):
-            return br[1]
+        if self._br is not None:
+            return self._br
         # 放下提示（"从这里分叉"）画在卡片上方；悬停动作条骑在上边缘（-12）；下面和两边留给投影
         top = -34 if self.drop_hint else -14
         w, h = self._size.width(), self._size.height()
+        if self.drop_hint:
+            w = max(w, self._drop_box().right())
         if self._morph is not None:              # 过渡中：新旧外框都要装得下
             w, h = max(w, self._morph[0].width()), max(h, self._morph[0].height())
-        r = QRectF(0, 0, w, h).adjusted(-10, top, 10, 16)
-        self._br = ((QSize(self._size), self.drop_hint), r)
-        return r
+        self._br = QRectF(0, 0, w, h).adjusted(-10, top, 10, 16)
+        return self._br
 
     # ------------------------------------------------------------ 动效（v0.7.0）
     MORPH_S = 0.34
 
+    def _sync_cache(self):
+        # 多段动画可能重叠，等最后一段也结束才重新生成设备像素缓存。
+        if self.c.view._zooming_cache:
+            self._zoom_snap = None
+            self.c.scene._zoom_nodes = None
+        changing = self.c.view._zooming_cache or self._hover_anim or self._lifting or self._morph is not None
+        self.setCacheMode(QGraphicsItem.NoCache if changing else QGraphicsItem.DeviceCoordinateCache)
+
     def morph_rect(self):
-        """形态 / 尺寸过渡中当前的外框 (QRectF, 进度 0..1)；不在过渡中 → None。"""
+        """形态 / 尺寸过渡中当前的外框 (QRectF, 进度 0..1)；不在过渡中 → None。
+        外框对齐到整设备像素：九宫格底板样张按小数相位缓存，不然过渡中每帧都是新相位、新样张。"""
         m = self._morph
         if m is None:
             return None
         x = min(1.0, (time.perf_counter() - m[1]) / self.MORPH_S)
         e = motion.SMOOTH(x)
         a, b = m[0], self._size
-        return QRectF(0, 0, motion.lerp(a.width(), b.width(), e), motion.lerp(a.height(), b.height(), e)), e
+        w, h = motion.lerp(a.width(), b.width(), e), motion.lerp(a.height(), b.height(), e)
+        k = self.c.view.transform().m11() * self.c.devicePixelRatioF()
+        if k > 0:
+            w, h = round(w * k) / k, round(h * k) / k
+        return QRectF(0, 0, w, h), e
 
     def start_morph(self, old: QSize):
         """外框从 old 平滑变到现在的尺寸：底板跟着长大 / 缩小，内容裁在底板里并淡入。"""
@@ -771,25 +1565,25 @@ class NodeItem(QGraphicsObject):
         if frm == self._size:
             return
         self.prepareGeometryChange()
-        self._morph = (frm, time.perf_counter(), cur is not None)
+        # 同一张卡片因流式输出、公式精排长高时，已经读到的文字保持原亮度。
+        fade = cur is None and old.width() != self._size.width()
+        self._morph = (frm, time.perf_counter(), fade)
         self._morph_snap = None
         # 过渡期间外框每帧都在变：设备缓存每帧整张重做（排版 + 投影 + 公式），GPU 上还要每帧重新上传。
-        # 改成不缓存，内容只拍一次（_morph_snapshot），每帧画底板 + 贴这张图
-        if not self.c.view._zooming_cache:
-            self.setCacheMode(QGraphicsItem.NoCache)
+        # 改成不缓存，内容只拍一次（_content_snapshot），每帧画底板 + 贴这张图
+        self._sync_cache()
 
         def tick(now, _dt):
             if self._morph is None or now - self._morph[1] >= self.MORPH_S:
                 self.prepareGeometryChange()
                 self._morph = None
-                self._morph_snap = None
-                if not self.c.view._zooming_cache and not self._hover_anim:
-                    self.setCacheMode(QGraphicsItem.DeviceCoordinateCache)
-                self.update()
+                self._sync_cache()
+                # 内容没变：不作废正文快照，重建设备缓存时直接用它（不再整张重新排版一遍）
+                self._repaint_snapshot()
                 if self.scene() is not None:
-                    self.c.view.bg_dirty()
+                    self.c.view.bg_dirty((self.node.id,))
                 return False
-            self.update()
+            self._repaint_snapshot()
             return True
         motion.ticker().add(("morph", id(self)), tick)
 
@@ -798,13 +1592,17 @@ class NodeItem(QGraphicsObject):
         浮起前 / 浮起后各拍一张，按进度交叉淡入（_paint_hover_fade），结束后换回设备缓存。"""
         target = 1.0 if on else 0.0
         if not motion.enabled():
+            if self._hover_anim:
+                motion.ticker().remove(("hover", id(self)))
+                self._hover_anim = False
+                self._sync_cache()
             self._hover_t = target
+            self.update()
             return
         if not self._hover_anim:
             self._hover_anim = True
             self._hover_snaps = None
-            if not self.c.view._zooming_cache:
-                self.setCacheMode(QGraphicsItem.NoCache)
+            self._sync_cache()
 
         def tick(_now, dt):
             self._hover_t = motion.approach(self._hover_t, target, dt, 0.055)
@@ -812,36 +1610,41 @@ class NodeItem(QGraphicsObject):
             if done:
                 self._hover_t = target
                 self._hover_anim = False
-                self._hover_snaps = None
-                if not self.c.view._zooming_cache and self._morph is None:
-                    self.setCacheMode(QGraphicsItem.DeviceCoordinateCache)
-            QGraphicsObject.update(self)         # 只是重贴，不作废快照（见 update）
+                if not self._lifting:
+                    self._hover_snaps = None
+                self._sync_cache()
+            self._repaint_snapshot()
             return not done
         motion.ticker().add(("hover", id(self)), tick)
 
     def _paint_hover_fade(self, p: QPainter):
         dev = p.device()
         dpr = dev.devicePixelRatioF() if dev is not None else 1.0
-        s = abs(p.worldTransform().m11()) * dpr
-        key = (QSize(self._size), round(s, 3), self.scroll)
+        # 拿起卡片时只有外层变换在动；不要按每帧略微不同的放大倍数反复重画两份正文。
+        s = abs(p.worldTransform().m11()) * dpr / self.scale()
+        key = (QSize(self._size), round(s, 3), self._lifting)
         snaps = self._hover_snaps
         if snaps is None or snaps[0] != key:
-            t = self._hover_t
+            hover, lift = self._hover_t, self._lift_t
             try:
                 self._hover_t = 0.0
+                if self._lifting:
+                    self._lift_t = 0.0
                 a = self._snapshot(s)
                 self._hover_t = 1.0
+                if self._lifting:
+                    self._lift_t = 1.0
                 b = self._snapshot(s)
             finally:
-                self._hover_t = t
+                self._hover_t, self._lift_t = hover, lift
             snaps = self._hover_snaps = (key, self.boundingRect(), a, b)
         _, br, a, b = snaps
-        t = self._hover_t
+        t = min(1.0, (self._lift_factor() - 1.0) / 1.7) if self._lifting else self._hover_t
         p.setRenderHint(QPainter.SmoothPixmapTransform)
-        p.drawPixmap(br, a, QRectF(a.rect()))
+        _draw_tiles_rect(p, a, br)
         if t > 0.0:
             p.setOpacity(p.opacity() * t)
-            p.drawPixmap(br, b, QRectF(b.rect()))
+            _draw_tiles_rect(p, b, br)
 
     LIFT_SCALE = 0.03
 
@@ -853,9 +1656,15 @@ class NodeItem(QGraphicsObject):
         if on == self._lifted:
             return
         self._lifted = on
+        self.c.scene._zoom_nodes = None
         if on:
             self.setZValue(3)                    # 拿着的在最上面（放下后回到原来的层）
         if not motion.enabled():
+            if self._lifting:
+                motion.ticker().remove(("lift", id(self)))
+                self._lifting = False
+                self._hover_snaps = None
+                self._sync_cache()
             self._apply_lift(0.0)
             if not on:
                 self.setZValue(1)
@@ -863,6 +1672,8 @@ class NodeItem(QGraphicsObject):
         b = self.body()
         self.setTransformOriginPoint(b.center())
         t0, start = time.perf_counter(), self._lift_t
+        self._lifting = True
+        self._sync_cache()
 
         def tick(now, _dt):
             if self.scene() is None:
@@ -878,21 +1689,31 @@ class NodeItem(QGraphicsObject):
                 done = x > 0.5
             self._apply_lift(1.0 if (done and on) else (0.0 if done else v))
             self.c.view.bg_dirty((self.node.id,))
-            if done and not on:
-                self.setZValue(1)
+            if done:
+                self._lifting = False
+                self._hover_snaps = None
+                self._sync_cache()
+                if not on:
+                    self.setZValue(1)
             return not done
         motion.ticker().add(("lift", id(self)), tick)
 
     def _apply_lift(self, v: float):
         self._lift_t = v
         self.setScale(1.0 + self.LIFT_SCALE * v)
-        self.update()
+        self._repaint_snapshot()
 
     def _surf(self, p, b, radius, edge, edge_w=1.0, halo=False, lift=1.0):
-        """节点自己的底板：悬停时投影平滑加深（浮起来）；形态过渡时底板由 paint 统一画，这里跳过。"""
-        if getattr(self, "_skip_surface", False):
+        """节点自己的底板：悬停时投影平滑加深（浮起来）。拍正文快照时只记下参数，由 _paint_layered 按当前状态画。"""
+        if self._record_gpu is not None:
+            self._record_gpu.append({"rect": QRectF(b), "radius": float(radius), "edge": QColor(edge),
+                                     "edge_w": float(edge_w), "halo": bool(halo), "lift": float(lift),
+                                     "shadow": True, "fill": None, "fixed_edge": False})
             return
-        _surface(p, b, radius, edge, edge_w, halo, lift * self._lift_factor())
+        if self._record_surface is not None:
+            self._record_surface.append((QRectF(b), radius, edge_w, halo, lift))
+            return
+        _draw_surface(p, b, radius, edge, edge_w, halo, lift * self._lift_factor())
 
     def _edge_color(self, sel: bool) -> QColor:
         if sel or self.drop_hint:
@@ -917,7 +1738,7 @@ class NodeItem(QGraphicsObject):
             if not g.isNull():
                 path.addRect(g)
         if self.drop_hint:
-            path.addRect(QRectF(0, -32, max(b.width(), 240), 34))
+            path.addRect(self._drop_box().adjusted(0, -2, 0, 6))
         return path
 
     def edge_rect(self) -> QRectF:
@@ -940,6 +1761,10 @@ class NodeItem(QGraphicsObject):
         if self.node.origin == "fork":
             return "新话题（这个叶子不能追问）"
         return "追加到这个草稿" if self.node.status == DRAFT else "从这里分叉"
+
+    def _drop_box(self):
+        width = math.ceil(QFontMetricsF(_font(12, True)).horizontalAdvance(self.drop_label())) + 36
+        return QRectF(0, -30, width, 24)
 
     # ------------------------------------------------------------ 悬停动作
     def actions(self) -> list:
@@ -995,6 +1820,9 @@ class NodeItem(QGraphicsObject):
         return None
 
     def _paint_actions(self, p):
+        if self._record_surface is not None and not self.is_head():
+            self._record_live.append("actions")     # 随选中 / 悬停变：拍正文快照时不画，合成时再画
+            return
         if not self.show_actions():
             return
         rects = self.action_rects()
@@ -1040,25 +1868,56 @@ class NodeItem(QGraphicsObject):
             return self._answer_h > self.answer_view_h() + 1
         return self.content_h > self._size.height() + 1
 
-    def scroll_by(self, dy):
-        top = (self._answer_h - self.answer_view_h()) if self.split else (self.content_h - self._size.height())
-        key = ("scroll", id(self))
-        base = getattr(self, "_scroll_target", self.scroll) if motion.ticker().has(key) else self.scroll
-        target = max(0, min(top, base - dy))
-        if not motion.enabled():
-            self.scroll = target
-            self.update()
+    def _scroll_limit(self, prompt):
+        if prompt:
+            return self._prompt_limit if self.split else 0.0
+        return self._answer_h - self.answer_view_h() if self.split else self.content_h - self._size.height()
+
+    def scroll_by(self, dy, prompt=False, *, direct=False):
+        if not dy:
             return
+        self.c.drop_preview(self)
+        offset = self._prompt_scroll if prompt else self.scroll
+        key = ("scroll", id(self))
+        following = motion.ticker().has(key) and self._scroll_prompt == prompt
+        # 触控板已提供逐像素惯性。滚轮反向时丢弃尚未走完的距离，立即响应反向输入。
+        base = self._scroll_target if following and not direct and (self._scroll_target - offset) * dy < 0 else offset
+        target = max(0, min(self._scroll_limit(prompt), base - dy))
+        self._scroll_prompt = prompt
         self._scroll_target = target
 
-        def tick(_now, dt):                      # 滚轮一格不再一下跳过去：顺滑地追上目标（触控板也一样跟手）
-            hi = (self._answer_h - self.answer_view_h()) if self.split else (self.content_h - self._size.height())
-            self._scroll_target = max(0.0, min(max(0.0, hi), self._scroll_target))   # 内容变短 / 换了形态
-            self.scroll = motion.approach(self.scroll, self._scroll_target, dt, 0.06)
-            done = abs(self.scroll - self._scroll_target) < 0.5
-            if done:
-                self.scroll = self._scroll_target
-            self.update()
+        def move(value):
+            if prompt:
+                self._prompt_scroll = value
+            else:
+                self.scroll = value
+            if self.split:
+                area = self._prompt_view() if prompt else self.answer_rect()
+                if not prompt and self.node.answer:
+                    view = self.c.view
+                    if view._scroll_node not in (None, self.node.id):
+                        view._finish_scroll()
+                    view._scroll_node = self.node.id
+                    view._scroll_idle.start()
+                self.update(area.adjusted(-2, 0, PAD, 0))
+            else:
+                self.update()
+
+        if direct or target == offset or not motion.enabled():
+            motion.ticker().remove(key)
+            if target != offset:
+                move(target)
+            return
+
+        if not following or base == offset:
+            self._scroll_velocity = 0.0
+
+        def tick(_now, dt):
+            self._scroll_target = max(0.0, min(self._scroll_limit(prompt), self._scroll_target))
+            current = self._prompt_scroll if prompt else self.scroll
+            value, self._scroll_velocity = motion.scroll_step(current, self._scroll_target, self._scroll_velocity, dt)
+            done = abs(value - self._scroll_target) < 0.25
+            move(self._scroll_target if done else value)
             return not done
         motion.ticker().add(key, tick)
 
@@ -1069,21 +1928,21 @@ class NodeItem(QGraphicsObject):
             ses = self.session()
             q = self.c.store.queue_of(ses.id) if ses is not None else []
             k = next((i + 1 for i, x in enumerate(q) if x is n), 0)
+            if "compose" in n.meta:
+                return f"排队 #{k} · 编辑中", ACCENT
             why = getattr(ses, "queue_paused", "") if ses is not None else ""
             if why:
                 return f"排队 #{k} · 已暂停：{why[:30]}", theme.DANGER
-            return f"排队 #{k} · 上一轮答完后自动发送", ACCENT
+            return f"排队 #{k}", ACCENT
         if n.session_id and n.status == PENDING:
             w = n.meta.get("waiting")
             if w == "approval":
                 return "等你在终端里确认", theme.ACCENT
             if w == "scrolling":
                 return "你在终端里滚动查看 · 退出滚动后自动发送", theme.ACCENT
-            if n.meta.get("live"):
-                return "终端里正在进行 · Agent 运行中…", UNDERLINE
-            if not n.meta.get("delivered"):
-                return "正在发送到终端…", UNDERLINE
-            return "Agent 运行中…", UNDERLINE
+            if not n.meta.get("live") and not n.meta.get("delivered"):
+                return "发送中…", UNDERLINE
+            return "运行中…", UNDERLINE
         if n.session_id and n.status == DRAFT and n.meta.get("error"):
             return "未发送 · " + n.meta["error"][:40], theme.DANGER
         base = {DRAFT: ("草稿 · 回车发送", ACCENT), PENDING: ("连接中…", UNDERLINE),
@@ -1093,39 +1952,84 @@ class NodeItem(QGraphicsObject):
             return "在终端里进行 · " + base[0], MUTED
         return base
 
-    def update(self, *a):
-        self._zoom_snap = None                   # 内容变了：缩放中 / 悬停过渡中的快照作废
-        self._hover_snaps = None
+    def _repaint_snapshot(self, *a):
+        """浮起、悬停和形态过渡能重用节点快照，整幅画面已经变了。"""
+        self.c.view.invalidate_pan()
+        comp = getattr(self.c.view, "comp", None)
+        if comp is not None:
+            comp.look_changed(self)
+            self.c.view.viewport().update()          # 合成器自己出帧：每帧主动要下一帧
         super().update(*a)
 
-    def _snapshot(self, s: float) -> QPixmap:
+    def update(self, *a):
+        """内容（文字 / 排版 / 主题 / 滚动……）变了：所有快照作废，重画时整张画。"""
+        self._zoom_snap = None                   # 内容变了：缩放中 / 悬停过渡中的快照作废
+        self._hover_snaps = None
+        self._morph_snap = None
+        self._rev += 1
+        comp = getattr(self.c.view, "comp", None)
+        if comp is not None:
+            comp.content_changed(self)
+        self._snap_look = False
+        self._repaint_snapshot(*a)
+
+    def _look_update(self, *a):
+        """只有画布状态（选中、当前路径、多选、拿着图）变了：正文快照留着，重画时只换底板和动态部件。"""
+        self._zoom_snap = None
+        self._hover_snaps = None
+        self._snap_look = True
+        comp = getattr(self.c.view, "comp", None)
+        if comp is not None:
+            comp.look_changed(self)
+            self.c.view.viewport().update()
+        self._repaint_snapshot(*a)
+
+    def _snapshot(self, s: float) -> _Tiles:
         """按 s（设备像素 / 场景单位）把节点整张画成图：缩放过程中每帧只贴这张图，不再重排文字、重画投影。"""
         br = self.boundingRect()
-        w, h = max(1, min(4096, math.ceil(br.width() * s))), max(1, min(4096, math.ceil(br.height() * s)))
-        pm = QPixmap(w, h)
-        pm.fill(Qt.transparent)
-        q = QPainter(pm)
-        q.setRenderHints(QPainter.Antialiasing | QPainter.TextAntialiasing | QPainter.SmoothPixmapTransform)
-        q.scale(w / br.width(), h / br.height())
-        q.translate(-br.left(), -br.top())
-        self._paint_body(q)
-        q.end()
-        return pm
+        s = _fit_snapshot_scale(s, br.width(), br.height())
+        w, h = max(1, math.ceil(br.width() * s)), max(1, math.ceil(br.height() * s))
+
+        def draw(q):
+            q.scale(s, s)
+            q.translate(-br.left(), -br.top())
+            self._paint_body(q)
+        return _tiled_pixmap(w, h, s, draw)
+
+    def _zoom_image(self, scale):
+        if self._zoom_snap is None:
+            tiles = self._snapshot(scale)
+            self._zoom_snap = tiles, QRectF(0, 0, tiles.width, tiles.height)
+        return self._zoom_snap
 
     def paint(self, p: QPainter, opt, widget=None):
         m = self.morph_rect()
         v = self.c.view
         if m is None and v._zooming_cache:
-            pm = self._zoom_snap
-            if pm is None:
-                pm = self._zoom_snap = self._snapshot(v._zoom_snap_scale)
             p.setRenderHint(QPainter.SmoothPixmapTransform)   # 试过最近邻：4K 下并不更快，保留平滑
-            p.drawPixmap(self.boundingRect(), pm, QRectF(pm.rect()))
+            _draw_tiles_rect(p, self._zoom_image(v._zoom_snap_scale)[0], self.boundingRect())
             return
-        if m is None and self._hover_anim:
-            self._paint_hover_fade(p)
+        # 滚动和拖选会持续使两份悬停快照失效，此时直接画当前帧。
+        selecting = self._drag and self._drag[0] in ('select_answer', 'select_prompt')
+        if (m is None and (self._hover_anim or self._lifting) and not selecting
+                and v._scroll_node != self.node.id):
+            # 悬停 / 拿起只改变底板（投影深浅、描边颜色）：正文拍一次，底板每帧按当前进度用九宫格画。
+            # 以前浮起前、浮起后各整张拍一次再交叉淡入，结束后设备缓存再整张画一次——一次悬停三遍排版。
+            if not self._paint_layered(p, live=True):
+                self._paint_hover_fade(p)
             return
         if m is None:
+            # 只是选中 / 当前路径变了：正文快照还在，贴正文 + 按新状态画底板和动态部件，不再重排整张卡片
+            if self._snap_look:
+                if self._paint_layered(p, live=True):
+                    self.c._keep_snapshot(self, self._morph_snap[3])
+                    return
+            # 动画刚结束、Qt 重建设备缓存：内容和动画里那张正文快照一样，直接合成，不再整张排版一遍。用完就放掉省内存。
+            elif self._morph_snap is not None:
+                done = self._paint_layered(p, live=False)
+                self._morph_snap = None
+                if done:
+                    return
             self._paint_body(p)
             return
         # 形态过渡：先画一块当前大小的底板，再把最终内容裁进去、淡入（像 iOS 卡片展开）
@@ -1134,36 +2038,127 @@ class NodeItem(QGraphicsObject):
         sel = self.c.selected_id == self.node.id or self.is_picked()
         small = self.mode in ("dot", "prompt") and not self.is_head()
         radius = min(r.width(), r.height()) / 2 if small else min(12.0, min(r.width(), r.height()) / 2)
-        _surface(p, r, radius, self._edge_color(sel), 1.5 if sel else 1.0, halo=sel, lift=self._lift_factor())
+        _draw_surface(p, r, radius, self._edge_color(sel), 1.5 if sel else 1.0, halo=sel, lift=self._lift_factor())
         p.save()
         clip = QPainterPath()
+        clip.setFillRule(Qt.WindingFill)
         clip.addRoundedRect(r, radius, radius)
+        # 工具条骑在上边缘，连线挂点跨过左边缘。流式回答长高时两者都要保持完整。
+        if not small:
+            clip.addRect(QRectF(-6, -14, r.width() + 6, 14 + HUB_Y + 5))
+        if self.drop_hint:
+            clip.addRect(self._drop_box().adjusted(-1, -1, 1, 1))
         p.setClipPath(clip, Qt.IntersectClip)
-        p.setOpacity(min(1.0, 0.25 + e * 1.1))
+        if self._morph[2]:
+            p.setOpacity(min(1.0, 0.25 + e * 1.1))
         try:
-            br, pm = self._morph_snapshot(p)
-            p.setRenderHint(QPainter.SmoothPixmapTransform)
-            p.drawPixmap(br, pm, QRectF(pm.rect()))
+            snap = self._content_snapshot(p)
+            self._draw_content(p, snap)
+            for what in snap[5]:
+                if what == "hub":
+                    self._paint_hub(p)
+                elif what == "actions":
+                    self._paint_actions(p)
         finally:
             p.restore()
 
-    def _morph_snapshot(self, p: QPainter):
-        """过渡中的内容（不含底板）按当前清晰度拍一次；尺寸 / 清晰度 / 滚动变了才重拍。"""
+    def _snap_scale(self, p: QPainter) -> float:
+        """快照的清晰度（设备像素 / 场景单位）。不含拿起时的放大：那是外层变换，每帧都略有不同。"""
         dev = p.device()
         dpr = dev.devicePixelRatioF() if dev is not None else 1.0
-        s = abs(p.worldTransform().m11()) * dpr
+        return abs(p.worldTransform().m11()) * dpr / self.scale()
+
+    @staticmethod
+    def _snap_geometry(br: QRectF, scale: float):
+        """正文快照的清晰度和图幅。超过 4096 像素（超大卡片高倍放大）时等比降低清晰度让整张图都装得下，
+        不再把图截到 4096 —— 以前超出上限的正文会缺块。返回 (清晰度, ox, oy, w, h)。"""
+        def ext(sc):
+            ox, oy = math.ceil(-br.left() * sc), math.ceil(-br.top() * sc)
+            return ox, oy, max(1, ox + math.ceil(br.right() * sc)), max(1, oy + math.ceil(br.bottom() * sc))
+
+        s = max(1e-3, scale)
+        ox, oy, w, h = ext(s)
+        if w > 4096 or h > 4096 or w * h > 16 * 1024 * 1024:
+            k = min(4096.0 / w, 4096.0 / h, math.sqrt(16 * 1024 * 1024 / max(1, w * h)))
+            s = max(1e-3, s * k * 0.999)
+            ox, oy, w, h = ext(s)
+            w, h = min(w, 4096), min(h, 4096)
+        return s, ox, oy, w, h
+
+    def _content_snapshot(self, p: QPainter, create=True):
+        """不含底板的正文按当前清晰度拍一次：(键, 原点 x, 原点 y, 图, 底板参数)。尺寸 / 清晰度 / 滚动变了才重拍；
+        内容变了由 update() 作废。图按清晰度 s 整数倍对齐：节点原点落在图上的整像素 (原点 x, 原点 y) 处，
+        这样不缩放时可以 1:1 贴到设备像素上（不重采样，文字和直接画一样清楚）。"""
+        s = self._snap_scale(p)
         key = (QSize(self._size), round(s, 3), self.scroll)
         snap = self._morph_snap
         if snap is not None and snap[0] == key:
-            return snap[1], snap[2]
-        self._skip_surface = True
-        try:
-            pm = self._snapshot(s)
-        finally:
-            self._skip_surface = False
+            return snap
+        if not create:
+            return None
         br = self.boundingRect()
-        self._morph_snap = (key, br, pm)
-        return br, pm
+        s = _fit_snapshot_scale(s, br.width(), br.height())
+        ox, oy = math.ceil(-br.left() * s), math.ceil(-br.top() * s)
+        w = max(1, ox + math.ceil(br.right() * s))
+        h = max(1, oy + math.ceil(br.bottom() * s))
+        surfs, lives = [], []
+        self._record_surface = surfs
+        self._record_live = lives
+        try:
+            def draw(q):
+                q.translate(ox, oy)
+                q.scale(s, s)
+                self._paint_body(q)
+            tiles = _tiled_pixmap(w, h, s, draw)
+        finally:
+            self._record_surface = None
+            self._record_live = None
+        snap = self._morph_snap = (key, ox, oy, tiles, surfs, lives)
+        return snap
+
+    def _draw_content(self, p: QPainter, snap):
+        _, ox, oy, tiles, *_ = snap
+        s = tiles.scale
+        frame = _device_frame(p)
+        if frame is not None and abs(frame[0].m11() - s) < 1e-3:
+            # 不缩放：节点原点取整到设备像素后 1:1 贴（底板九宫格用同样的取整，两者不会错开）
+            to_dev, dpr = frame
+            o = to_dev.map(QPointF(0, 0))
+            p.save()
+            p.setWorldTransform(_device_xform(dpr))
+            _draw_tiles_device(p, tiles, round(o.x()) - ox, round(o.y()) - oy)
+            p.restore()
+            return
+        p.setRenderHint(QPainter.SmoothPixmapTransform)
+        _draw_tiles_rect(p, tiles, QRectF(-ox / s, -oy / s, tiles.width / s, tiles.height / s))
+
+    def _paint_layered(self, p: QPainter, live: bool) -> bool:
+        """底板（九宫格，按当前悬停 / 拿起进度）+ 正文快照 + 动态部件。只用于有标准底板的形态；圆点（描边颜色在正文里）、
+        会话头（标题宽度看动作条）和多选（外圈画在底板下面）返回 False，由调用方照旧画。live=False：只用已有的快照，没有就返回 False。"""
+        if self.is_head() or (self.mode == "dot" and not self.is_head()) or self.is_picked():
+            return False
+        snap = self._content_snapshot(p, create=live)
+        if snap is None or not snap[4]:
+            return False
+        sel = self.c.selected_id == self.node.id
+        edge = self._edge_color(sel)
+        # 底板颜色 / 粗细 / 外圈 / 浮起都按当前状态重算（拍照时记下的只是位置和圆角）
+        if self.mode == "prompt":
+            edge_w, halo, lift = (1.5 if sel else 1.0), sel, 0.6
+        else:
+            edge_w = 1.5 if (sel or self.drop_hint) else 1.0
+            halo = sel or self.drop_hint
+            lift = 1.4 if sel else 1.0
+        p.setRenderHint(QPainter.Antialiasing)
+        for b, radius, *_ in snap[4]:
+            _draw_surface(p, b, radius, edge, edge_w, halo, lift * self._lift_factor())
+        self._draw_content(p, snap)
+        for what in snap[5]:
+            if what == "hub":
+                self._paint_hub(p)
+            elif what == "actions":
+                self._paint_actions(p)
+        return True
 
     def _paint_body(self, p: QPainter):
         p.setRenderHint(QPainter.Antialiasing)
@@ -1174,11 +2169,17 @@ class NodeItem(QGraphicsObject):
         edge = self._edge_color(sel)
         b = self.body()
         if picked:                       # 多选：外面一圈半透明强调色
-            p.setPen(Qt.NoPen)
-            p.setBrush(theme.color("accent", 40))
             rr = b.adjusted(-6, -6, 6, 6)
-            p.drawRoundedRect(rr, rr.height() / 2 if self.mode in ("dot", "prompt") else 17,
-                              rr.height() / 2 if self.mode in ("dot", "prompt") else 17)
+            rad = rr.height() / 2 if self.mode in ("dot", "prompt") else 17
+            if self._record_gpu is not None:
+                # 合成器：画在底板下面（先记一块只有颜色、没有投影和描边的底板），不压到卡片内容上
+                self._record_gpu.append({"rect": QRectF(rr), "radius": float(rad), "edge": QColor(0, 0, 0, 0),
+                                         "edge_w": 0.0, "halo": False, "lift": 1.0, "shadow": False,
+                                         "fill": QColor(theme.color("accent", 40)), "fixed_edge": True})
+            else:
+                p.setPen(Qt.NoPen)
+                p.setBrush(theme.color("accent", 40))
+                p.drawRoundedRect(rr, rad, rad)
         if self.is_head():
             self._paint_head(p, b, edge, sel)
             self._paint_hub(p)
@@ -1199,7 +2200,7 @@ class NodeItem(QGraphicsObject):
             return
         if self.mode == "dot":
             # 压在线上的一颗"珠子"：卡片色的外环把线断开，里面一颗实心的核；有分叉时核变大、写数字
-            kids = len(self.c.store.children(n.id))
+            kids = len(self.c._children.get(n.id, ()))
             c = QPointF(12, 12)
             hot = sel or self.drop_hint or self.hover
             if sel and not picked:
@@ -1260,8 +2261,22 @@ class NodeItem(QGraphicsObject):
                     p.setPen(QColor("white"))
                     p.setFont(_font(11))
                     p.drawText(box, Qt.AlignCenter, f"×{len(n.attachments)}")
-            if self._snip_p.toPlainText():
-                self._snip_p.draw(p, QPointF(PAD, self._snip_y), self._snip_col, 3)
+            if self._snip_doc is not None and self._snip_p.toPlainText():
+                doc = self._snip_doc
+                area = self._snippet_rect()
+                m = doc.documentMargin()
+                p.save()
+                p.setClipRect(area.adjusted(-2, 0, 2, 0), Qt.IntersectClip)
+                p.translate(area.topLeft() - QPointF(m, m))
+                ctx = self._ctx(self._snip_col)
+                ctx.clip = QRectF(0, m, doc.textWidth(), area.height())
+                if self._selecting_snip and self._prompt_selection is not None:
+                    _document_selection(ctx, self._prompt_cursor())
+                doc.documentLayout().draw(p, ctx)
+                p.restore()
+            elif self._snip_p.toPlainText():
+                self._snip_p.draw(p, QPointF(PAD, self._snip_y), self._snip_col, 3,
+                                  selection=self._prompt_selection if self._selecting_snip else None)
             if self.running():
                 steps = [tuple(s) for s in self.live().get("steps") or ()]
                 if steps:
@@ -1289,22 +2304,42 @@ class NodeItem(QGraphicsObject):
 
     def _paint_prompt(self, p, max_lines=None, last_w=None):
         """提示词（最上面）+ 右上角的时间 / 状态，和提示词第一行竖直居中对齐。"""
-        pr = self._prompt_rect
-        if self._prompt_selection:
-            lo, hi = sorted(self._prompt_selection)
-            for i, (y, h, _, start, length) in enumerate(self._prompt_p._lines[:max_lines]):
-                a, b = max(start, lo), min(start + length, hi)
-                if a < b:
-                    line = self._prompt_p._lay.lineAt(i)
-                    x1, x2 = line.cursorToX(a)[0], line.cursorToX(b)[0]
-                    bounds = QRectF(pr.x() + min(x1, x2), pr.y() + y, abs(x2 - x1), h)
-                    p.fillRect(bounds.intersected(pr), theme.color("accent", 90))
-        self._prompt_p.draw(p, pr.topLeft(), self._prompt_color(), max_lines, last_w)
-        self._corner_rect = _paint_corner(p, self._corner(), self.body().width() - PAD, pr.top(),
-                                          self._prompt_p.first_line_h())
+        area = self._prompt_view() if self.split else self._prompt_rect
+        scroll = self._prompt_scroll if self.split else 0.0
+        pos = area.topLeft() - QPointF(0, scroll)
+        p.save()
+        selection = None if self._selecting_snip else self._prompt_selection
+        doc = self._prompt_doc
+        if doc is not None:
+            m = doc.documentMargin()
+            p.save()
+            p.setClipRect(area, Qt.IntersectClip)
+            p.translate(pos - QPointF(m, m))
+            ctx = self._ctx(self._prompt_color())
+            ctx.clip = QRectF(0, scroll + m, doc.textWidth(), area.height())
+            if selection:
+                _document_selection(ctx, self._prompt_cursor())
+            doc.documentLayout().draw(p, ctx)
+            p.restore()
+            first_h = QFontMetricsF(doc.defaultFont()).height()
+        else:
+            visible = None
+            if self.split and self._prompt_limit:
+                p.setClipRect(area, Qt.IntersectClip)
+                visible = self._prompt_p.line_at(scroll), self._prompt_p.line_at(scroll + area.height()) + 1
+            self._prompt_p.draw(p, pos, self._prompt_color(), max_lines, last_w, visible, selection)
+            first_h = self._prompt_p.first_line_h()
+        corner = _paint_corner(p, self._corner(), self.body().width() - PAD, pos.y(), first_h)
+        self._corner_rect = corner.intersected(area)
+        p.restore()
+        if self.split and self._prompt_limit:
+            self._scrollbar(p, area.adjusted(0, 0, 10, 0), scroll, self._prompt_limit)
 
     def _paint_hub(self, p):
         """卡片 / 展开 / 会话头左上的小圆点：就是它缩成圆点时的那个点，连线都连在这里。"""
+        if self._record_surface is not None:
+            self._record_live.append("hub")         # 亮不亮看当前路径：拍正文快照时不画，合成时再画
+            return
         n = self.node
         lit = self.c.selected_id == n.id or self.c.on_active_path(n.id) or n.origin == "session"
         p.setPen(QPen(theme.SCRIM, 1.5))
@@ -1321,8 +2356,9 @@ class NodeItem(QGraphicsObject):
         top = self._body_top
         if n.prompt:
             self._paint_prompt(p, PROMPT_LINES)
-        else:                                   # 还没写提示词：右上角只有"草稿"
-            self._corner_rect = _paint_corner(p, self._corner(), b.width() - PAD, 6, HEADER - 10)
+        else:  # 状态与图片左对齐，右上角留给读图按钮。
+            meta = self._corner()
+            self._corner_rect = _paint_corner(p, meta, PAD + _corner_width(meta), 5, HEADER - 10)
         p.save()
         p.setClipRect(QRectF(1, top, b.width() - 2, b.height() - top - 1), Qt.IntersectClip)
         p.translate(0, -self.scroll)
@@ -1359,13 +2395,13 @@ class NodeItem(QGraphicsObject):
         # 提示词：最上面，固定，不随回答滚动；超过三行时末行省略，后面一个"全文"
         pr = self._prompt_rect
         if self.prompt_elided and not self.prompt_full:
-            p.setFont(_font(11, True))
-            tw = p.fontMetrics().horizontalAdvance("全文") + 10
+            tw = self._more_width
             self._paint_prompt(p, PROMPT_LINES, last_w=pr.width() - tw)
-            ly = pr.top() + self._prompt_p.line_top(PROMPT_LINES - 1)
+            lh = 18 if self._prompt_doc is not None else self._prompt_p.first_line_h()
+            ly = pr.bottom() - lh if self._prompt_doc is not None else pr.top() + self._prompt_p.line_top(PROMPT_LINES - 1)
             p.setFont(_font(11, True))
             p.setPen(ACCENT)
-            p.drawText(QRectF(pr.right() - tw, ly, tw, self._prompt_p.first_line_h()),
+            p.drawText(QRectF(pr.right() - tw, ly, tw, lh),
                        Qt.AlignVCenter | Qt.AlignRight, "全文")
         else:
             self._paint_prompt(p)
@@ -1402,11 +2438,6 @@ class NodeItem(QGraphicsObject):
             steps = [tuple(s) for s in lv.get("steps") or ()][-LIVE_LINES:]
             if steps:
                 _paint_steps(p, steps, ar.left(), ar.top() + 22, ar.width())
-            elif n.meta.get("delivered"):
-                p.setPen(MUTED)
-                p.setFont(_font(12))
-                p.drawText(QRectF(ar.left(), ar.top() + 22, ar.width(), STEP_H), Qt.AlignVCenter,
-                           "还没有可显示的步骤（Agent 在思考，或者记录还没写到）")
         elif n.status == PENDING or (n.status == STREAMING and not n.answer) or not n.answer:
             label, col = self._status()
             p.setPen(UNDERLINE if n.status in (PENDING, STREAMING) else MUTED)
@@ -1420,16 +2451,46 @@ class NodeItem(QGraphicsObject):
             m = self._answer_margin()
             p.translate(ar.left() - m, ar.top() - self.scroll - m)
             ctx = self._ctx(theme.ERR_TEXT if n.status == ERROR else INK)
-            ctx.selections = []
-            if self._answer_selection.hasSelection():
-                sel = QAbstractTextDocumentLayout.Selection()
-                sel.cursor = self._answer_selection
-                sel.format.setBackground(theme.color('accent', 90))
-                ctx.selections = [sel]
-            self._answer_doc.documentLayout().draw(p, ctx)
+            ctx.clip = QRectF(0, self.scroll + m, ar.width() + 2 * m, ar.height())
+            _document_selection(ctx, self._answer_selection)
+            if (self.c.view._scroll_node != n.id or self._answer_selection.hasSelection()
+                    or not self._draw_scroll_strip(p, ctx)):
+                self._answer_doc.documentLayout().draw(p, ctx)
         p.restore()
         if self.can_scroll():
             self._scrollbar(p, ar.adjusted(0, 0, PAD - 2, 0), self.scroll, self._answer_h - self.answer_view_h())
+
+    def _draw_scroll_strip(self, p, ctx):
+        # 整个视口只保留一块，左右各留 2px 给斜体字形，纵向预绘半屏。
+        view = self.c.view
+        doc = self._answer_doc
+        scale = abs(p.deviceTransform().m11())
+        visible = ctx.clip.adjusted(-2, 0, 2, 0)
+        extra = min(180.0, visible.height() / 2)
+        key = (doc, doc.revision(), doc.textWidth(), scale, theme.NAME)
+        cached = view._scroll_strip
+        if cached is None or cached[0] != key or not cached[1].contains(visible):
+            rect = visible.adjusted(0, -extra, 0, extra)
+            w, h = math.ceil(rect.width() * scale), math.ceil(rect.height() * scale)
+            if min(w, h) <= 0 or max(w, h) > 4096 or w * h > 4_194_304:
+                return False
+            pm = QPixmap(w, h)
+            if pm.isNull():
+                return False
+            pm.fill(Qt.transparent)
+            with QPainter(pm) as q:
+                q.setRenderHints(p.renderHints())
+                q.scale(scale, scale)
+                q.translate(-rect.left(), -rect.top())
+                ctx.clip = rect
+                doc.documentLayout().draw(q, ctx)
+            view._scroll_strip = key, rect, pm
+        else:
+            _, rect, pm = cached
+        p.setRenderHint(QPainter.SmoothPixmapTransform)
+        p.drawPixmap(visible, pm, QRectF(0, (visible.top() - rect.top()) * scale,
+                                         visible.width() * scale, visible.height() * scale))
+        return True
 
     def _paint_thumb(self, p, i, r):
         a = self.node.attachments[i]
@@ -1513,19 +2574,17 @@ class NodeItem(QGraphicsObject):
             st = "等待这一轮的回答…"
         p.drawText(QRectF(PAD + 18, y, b.width() - 2 * PAD - 18, 20), Qt.AlignVCenter,
                    p.fontMetrics().elidedText(st, Qt.ElideRight, int(b.width() - 2 * PAD - 18)))
-        p.setPen(MUTED)
-        p.setFont(_font(11))
+        # 卡片上只留"它在哪"：目录（中间省略）。窗格地址、键位说明放进悬停提示
+        if ses.workdir:
+            p.setPen(MUTED)
+            p.setFont(_font(11))
+            draw_icon(p, "folder", QRectF(PAD + 1, y + 27, 12, 12), MUTED)
+            p.drawText(QRectF(PAD + 18, y + 24, b.width() - 2 * PAD - 18, 18), Qt.AlignVCenter,
+                       p.fontMetrics().elidedText(ses.workdir, Qt.ElideMiddle, int(b.width() - 2 * PAD - 18)))
         tgt = f"{ses.backend} · {ses.target} · {ses.pane_id}" + (f" · -L {ses.socket}" if ses.socket else "")
-        p.drawText(QRectF(PAD, y + 24, b.width() - 2 * PAD, 18), Qt.AlignVCenter,
-                   p.fontMetrics().elidedText(tgt, Qt.ElideRight, int(b.width() - 2 * PAD)))
-        wd = ses.workdir or "（工作目录未知）"
-        p.drawText(QRectF(PAD, y + 42, b.width() - 2 * PAD, 18), Qt.AlignVCenter,
-                   p.fontMetrics().elidedText(wd, Qt.ElideMiddle, int(b.width() - 2 * PAD)))
-        hint = "T 打开终端 · S 同步 · 会话是一条链，只在末尾接着问"
-        if ses.attached_turns and not self.c.store.children(self.node.id):
-            hint = f"接入时终端里已有 {ses.attached_turns} 轮（不导入）· T 打开终端"
-        p.drawText(QRectF(PAD, y + 62, b.width() - 2 * PAD, 18), Qt.AlignVCenter,
-                   p.fontMetrics().elidedText(hint, Qt.ElideRight, int(b.width() - 2 * PAD)))
+        tip = f"{tgt}\n{ses.workdir}\nT 打开终端  ·  S 同步" if ses.workdir else f"{tgt}\nT 打开终端  ·  S 同步"
+        if self.toolTip() != tip:
+            self.setToolTip(tip)
         self._paint_actions(p)
         self._paint_drop_hint(p)
 
@@ -1562,8 +2621,7 @@ class NodeItem(QGraphicsObject):
             return
         txt = self.drop_label()
         p.setFont(_font(12, True))
-        tw = p.fontMetrics().horizontalAdvance(txt) + 36
-        box = QRectF(0, -30, tw, 24)
+        box = self._drop_box()
         p.setPen(Qt.NoPen)
         p.setBrush(ACCENT)
         p.drawRoundedRect(box, 12, 12)
@@ -1681,7 +2739,16 @@ class NodeItem(QGraphicsObject):
             if self.c.view.navigating():
                 return
             self.set_hovered(True)
+        # 只在可点击的节点上预热，经过空白画布时不要求 GPU 重绘整屏。
+        if self.c.view.gpu:
+            self.c.view._keep_warm()
         pos = e.pos()
+        if self.split and self._answer_doc._sdd_wide_formulas:
+            hit = self._answer_position(pos, Qt.ExactHit) if self.answer_rect().contains(pos) else -1
+            if hit in self._answer_doc._sdd_wide_formulas:
+                self.c.want_preview(self, hit)
+            elif self.c._preview_for is self:
+                self.c.drop_preview(self)
         hot = self.action_at(pos)
         if hot != self.hot_action:
             self.hot_action = hot
@@ -1703,10 +2770,9 @@ class NodeItem(QGraphicsObject):
         b = self.body()
         if th:
             self.setCursor(Qt.PointingHandCursor)
-        elif self.split and (self.node.answer and self.answer_rect().contains(pos) or self._prompt_rect.contains(pos)):
+        elif (self._prompt_at(pos) or self._snippet_at(pos) or
+              (self.split and self.node.answer and not self.running() and self.answer_rect().contains(pos))):
             self.setCursor(Qt.IBeamCursor)
-        elif self.split and self.prompt_elided and self._prompt_rect.contains(pos):
-            self.setCursor(Qt.PointingHandCursor)
         elif self.mode == "open" and pos.x() > b.width() - GRIP and pos.y() > b.height() - GRIP:
             self.setCursor(Qt.SizeFDiagCursor)
         elif self.node.status == DRAFT and self._img_at(pos):
@@ -1740,40 +2806,52 @@ class NodeItem(QGraphicsObject):
             e.accept()
             self.c.node_action(self.node.id, act)
             return
+        # 选中时可能立刻从圆点展开。命中区域必须取自按下时的形态。
+        resize = self.mode == 'open' and pos.x() > b.width() - GRIP and pos.y() > b.height() - GRIP
         th = self.thumb_at(pos)
         on_prompt = self.split and self.prompt_elided and self._prompt_rect.contains(pos)
-        prompt_text = self.split and self.node.prompt and self._prompt_rect.contains(pos)
+        snippet = self._snippet_at(pos)
+        prompt_text = self._prompt_at(pos) or snippet
         answer_text = self.split and self.node.answer and self.answer_rect().contains(pos)
         on_process = self.split and not self._process_rect.isNull() and self._process_rect.contains(pos)
-        self.c.select(self.node.id, frame=False)   # 指针正按在节点上：不移动视图，否则圈画/拖动会错位
-        self._prompt_selection = None
-        if prompt_text:
-            self._answer_selection.clearSelection()
-            hit = self._prompt_p.position_at(pos - self._prompt_rect.topLeft(), None if self.prompt_full else PROMPT_LINES)
-            self._prompt_selection = (hit, hit)
-            self._drag = ("select_prompt", on_prompt, e.scenePos())
+        # 自动卡片按下就展开会改变鼠标下的文字。等松手区分单击和拖选。
+        defer_click = self.mode == 'card' and prompt_text and self.c.selected_id != self.node.id
+        if not defer_click and (self.c.selected_id != self.node.id or not (prompt_text or answer_text)):
+            self.c.select(self.node.id, frame=False)   # 指针正按在节点上：不移动视图，否则圈画/拖动会错位
+        extend = bool(e.modifiers() & Qt.ShiftModifier) and self.hasFocus() and (
+            (prompt_text and self._prompt_selection is not None and self._selecting_snip == snippet)
+            or (answer_text and not self.running() and self._prompt_selection is None))
+        if not extend:
+            self.clear_text_selection()
+        if prompt_text or (answer_text and not self.running()):
+            if self.c._cfloat is not None:
+                self.c._cfloat['focus'] = False
             self.setFlag(QGraphicsItem.ItemIsFocusable, True)
-            self.setFocus()
+            self.c.view.setFocus(Qt.MouseFocusReason)
+            self.setFocus(Qt.MouseFocusReason)
+        if prompt_text:
+            motion.ticker().remove(("scroll", id(self)))
+            self._selecting_snip = snippet
+            hit = self._prompt_position(pos)
+            self._prompt_selection = (self._prompt_selection[0] if extend else hit, hit)
+            self._drag = ("select_prompt", pos, on_prompt and not extend, e.scenePos(), defer_click and not extend)
             self.update()
             e.accept()
             return
         if answer_text and not self.running():
-            self._answer_anchor = self._answer_position(pos)
-            self._answer_selection.setPosition(self._answer_anchor)
-            self._drag = ('select_answer',)
-            self.setFlag(QGraphicsItem.ItemIsFocusable, True)
-            self.setFocus()
+            motion.ticker().remove(("scroll", id(self)))
+            self._answer_selection.setPosition(max(0, self._answer_position(pos)),
+                                               QTextCursor.KeepAnchor if extend else QTextCursor.MoveAnchor)
+            self._drag = ("select_answer", pos, extend, e.scenePos())
             self.update()
             e.accept()
             return
         if th is not None:
             # 缩略图：单击 = 灯箱；按住拖动 = 移动节点（拖出 CLICK_SLOP 后变成移动）
             self._drag = ("click", e.scenePos(), self.pos(), ("thumb", th[0]))
-        elif on_prompt:
-            self._drag = ("click", e.scenePos(), self.pos(), ("prompt",))
         elif on_process:
             self._drag = ("click", e.scenePos(), self.pos(), ("process",))
-        elif self.mode == "open" and pos.x() > b.width() - GRIP and pos.y() > b.height() - GRIP:
+        elif resize:
             self._drag = ("resize", e.scenePos(), QSize(self._size))
         elif self.node.status == DRAFT and (hit := self._img_at(pos)):
             i, r, s, q = hit
@@ -1797,19 +2875,16 @@ class NodeItem(QGraphicsObject):
     def mouseMoveEvent(self, e):
         if not self._drag:
             return
-        if self._drag[0] == 'select_prompt':
-            hit = self._prompt_p.position_at(e.pos() - self._prompt_rect.topLeft(), None if self.prompt_full else PROMPT_LINES)
-            self._prompt_selection = (self._prompt_selection[0], hit)
-            self.update()
-            e.accept()
-            return
-        if self._drag[0] == 'select_answer':
-            if self._answer_anchor is None:
-                self._drag = None
-                return
-            self._answer_selection.setPosition(self._answer_anchor)
-            self._answer_selection.setPosition(self._answer_position(e.pos()), QTextCursor.KeepAnchor)
-            self.update()
+        if self._drag[0] in ("select_prompt", "select_answer"):
+            pos = e.pos()
+            prompt = self._drag[0] == "select_prompt"
+            self._drag = (self._drag[0], pos, *self._drag[2:])
+            self._extend_selection(pos)
+            ar = self._prompt_view() if prompt else self.answer_rect()
+            if self._scroll_limit(prompt) > 0 and not ar.top() <= pos.y() <= ar.bottom():
+                motion.ticker().add(("select", id(self)), self._scroll_selection)
+            else:
+                motion.ticker().remove(("select", id(self)))
             e.accept()
             return
         if self._drag[0] == "click":
@@ -1842,8 +2917,8 @@ class NodeItem(QGraphicsObject):
             self.node.h = max(120, self._drag[2].height() + d.y())
             if self.node.mode == "auto":
                 self.node.mode = "open"
-            self.relayout()
-            self.c.on_item_moved()
+            self.relayout()  # 尺寸变化已经在 relayout 中局部更新了连线
+            self.c.reposition_overlays()
         elif self._drag[0] == "draw":
             i, st, r, s = self._stroke
             q = QPointF(e.pos().x(), e.pos().y() + self.scroll)
@@ -1855,16 +2930,36 @@ class NodeItem(QGraphicsObject):
         self.c.view.item_drag = False
         if self._drag:
             kind = self._drag[0]
-            if kind == 'select_prompt':
-                if self._drag[1] and (e.scenePos() - self._drag[2]).manhattanLength() < CLICK_SLOP:
+            if kind in ("select_prompt", "select_answer"):
+                # 高频指针事件可能被合并，最后一个移动事件不一定落在松手的位置。
+                if e.pos() != self._drag[1]:
+                    self._extend_selection(e.pos())
+                clicked = (e.scenePos() - self._drag[3]).manhattanLength() < CLICK_SLOP
+                if clicked and not (e.modifiers() & Qt.ShiftModifier):
+                    if kind == 'select_answer' and not self._answer_selection.hasSelection():
+                        hit = self._answer_position(e.pos(), Qt.ExactHit)
+                        if hit >= 0 and self._answer_doc.characterAt(hit) == '\ufffc':
+                            self._answer_selection.setPosition(hit)
+                            self._answer_selection.setPosition(hit + 1, QTextCursor.KeepAnchor)
+                            self.update(self.answer_rect())
+                    elif kind == 'select_prompt' and self._prompt_doc is not None:
+                        hit = self._prompt_position(e.pos(), Qt.ExactHit)
+                        if hit >= 0 and self._prompt_doc.characterAt(hit) == '\ufffc':
+                            self._prompt_selection = (hit, hit + 1)
+                            self.update(self._prompt_rect)
+                click = (clicked and kind == "select_prompt" and self._prompt_selection is not None
+                         and self._prompt_selection[0] == self._prompt_selection[1])
+                if click and self._drag[4]:
+                    self._end_text_drag()
+                    self.c.select(self.node.id, frame=False)
+                    if self.mode == "card":
+                        self.c.view.setFocus(Qt.MouseFocusReason)
+                        self.setFocus(Qt.MouseFocusReason)
+                elif click and self._drag[2]:
                     self.prompt_full = not self.prompt_full
                     self.relayout()
                     self.c.reposition_overlays()
-                self._drag = None
-                e.accept()
-                return
-            if kind == 'select_answer':
-                self._drag = None
+                self._end_text_drag()
                 e.accept()
                 return
             if kind == "group":
@@ -1877,11 +2972,6 @@ class NodeItem(QGraphicsObject):
             if kind == "click" and what[0] == "thumb":
                 self.c.open_lightbox(self.node.id, what[1])
                 return
-            if kind == "click" and what[0] == "prompt":
-                self.prompt_full = not self.prompt_full
-                self.relayout()
-                self.c.reposition_overlays()
-                return
             if kind == "click" and what[0] == "process":
                 self.toggle_process()
                 return
@@ -1889,27 +2979,25 @@ class NodeItem(QGraphicsObject):
             if kind == "draw":
                 self.c.reposition_overlays()     # 出现"撤销一笔"
 
+    def focusOutEvent(self, e):
+        # 拖选摘要不改变当前节点，切换焦点时也要清理这张卡片的高亮。
+        if self.mode == 'card' and self.c.selected_id != self.node.id:
+            self.clear_text_selection()
+        super().focusOutEvent(e)
+
     def keyPressEvent(self, e):
-        if self._prompt_selection is not None:
-            text = self._prompt_p.toPlainText().replace("\r\n", "\n").encode("utf-16-le")
-            if e.matches(QKeySequence.SelectAll):
-                self._prompt_selection = (0, len(text) // 2)
-                self.update()
-                e.accept()
-                return
-            if e.matches(QKeySequence.Copy):
-                a, b = sorted(self._prompt_selection)
-                if a < b:
-                    QApplication.clipboard().setText(text[a*2:b*2].decode("utf-16-le"))
-                e.accept()
-                return
-        if e.matches(QKeySequence.SelectAll) and self.split and self.node.answer:
-            self._answer_selection.select(QTextCursor.Document)
+        if e.matches(QKeySequence.Copy) and (text := self.selected_text()):
+            QApplication.clipboard().setText(text)
+            e.accept()
+            return
+        if e.matches(QKeySequence.SelectAll) and self._prompt_selection is not None:
+            self._prompt_selection = (0, self._prompt_end())
             self.update()
             e.accept()
             return
-        if e.matches(QKeySequence.Copy) and self._answer_selection.hasSelection():
-            self._copy_answer_selection()
+        if e.matches(QKeySequence.SelectAll) and self.split and self.node.answer:
+            self._answer_selection.select(QTextCursor.Document)
+            self.update()
             e.accept()
             return
         super().keyPressEvent(e)
@@ -1931,20 +3019,80 @@ class NodeItem(QGraphicsObject):
             return                       # Ctrl+双击 = 两次 Ctrl+单击（多选），不切换形态
         if e is not None and self.thumb_at(e.pos()) is not None:
             return                       # 缩略图上的双击 = 两次单击打开灯箱，不切换形态
-        self.node.mode = layout.next_manual_mode(self.mode)
-        self.c.refresh_modes()
-        self.c.request_save()
+        if e is not None and self.split and not self.is_picked():
+            pos = e.pos()
+            if self.node.answer and not self.running() and self.answer_rect().contains(pos):
+                self._prompt_selection = None
+                hit = self._answer_position(pos, Qt.ExactHit)
+                if hit >= 0:
+                    cur = self._answer_selection
+                    cur.setPosition(hit)
+                    if self._answer_doc.characterAt(hit) == "\ufffc":
+                        cur.movePosition(QTextCursor.NextCharacter, QTextCursor.KeepAnchor)
+                    else:
+                        cur.select(QTextCursor.WordUnderCursor)
+                    self.update()
+                e.accept()
+                return
+            if self.node.prompt and self._prompt_rect.contains(pos):
+                self._answer_selection.clearSelection()
+                doc = self._prompt_doc
+                if doc is None:
+                    doc = QTextDocument()
+                    doc.setPlainText(self._prompt_p.toPlainText())
+                hit = self._prompt_position(pos, Qt.ExactHit)
+                if hit < 0:
+                    e.accept()
+                    return
+                cur = QTextCursor(doc)
+                cur.setPosition(hit)
+                if doc.characterAt(hit) == '\ufffc':
+                    cur.movePosition(QTextCursor.NextCharacter, QTextCursor.KeepAnchor)
+                else:
+                    cur.select(QTextCursor.WordUnderCursor)
+                self._prompt_selection = (cur.anchor(), cur.position())
+                self.update()
+                e.accept()
+                return
+        self.c._set_mode(self.node, layout.next_manual_mode(self.mode))
 
 
 # =====================================================================================
+class ModeSwitch(QFrame):
+    """两格的分段控件（顺便问 / 分叉）。接口和 QComboBox 的那一小部分一样：setCurrentIndex / currentIndex / currentData。"""
+
+    def __init__(self, modes, parent=None):
+        super().__init__(parent)
+        self.setObjectName("sdd-fork-mode")
+        self.setAccessibleName("方式")
+        self.keys = [k for k, *_ in modes]
+        self.buttons = [theme.segment_button(f"sdd-fork-mode-{k}", text, tip, ic)
+                        for k, text, tip, ic in modes]
+        box, self.group = theme.segmented(self.buttons)
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.addWidget(box)
+        self.buttons[0].setChecked(True)
+
+    def setCurrentIndex(self, i: int):
+        if 0 <= i < len(self.buttons):
+            self.buttons[i].setChecked(True)
+
+    def currentIndex(self) -> int:
+        return next((i for i, b in enumerate(self.buttons) if b.isChecked()), 0)
+
+    def currentData(self):
+        return self.keys[self.currentIndex()]
+
+
 class ForkDialog(theme.Dialog):
     """顺便问 / 分叉一问。records 不为空时先选一段本机对话（不需要终端）。
-    版式：标题行（右侧是读取进度 / 会话名）→ 对话列表（两行：最后一问 / 目录 · Agent · 时间 · 轮数）→ 问题
-    → 底行：方式（只对 Claude）+「问」「取消」。Ctrl+Enter = 问。"""
-    MODES = (("btw", "顺便问 · 快，不用工具", "Claude 原生 /btw：只凭这段对话的上下文回答，不读文件；"
-                                              "不会写进那段对话"),
-             ("fork", "完整分叉 · 能读文件，慢一些", "带着这段对话的全部上下文另起一个一次性会话，"
-                                                   "可以读文件、跑只读命令；原对话不受影响"))
+    版式：标题行（右侧只在读取中 / 出错时有字）→ 搜索 → 对话列表（最后一问在上、时间在右上角；下一行 目录 · Agent · 轮数）
+    → 问题 → 底行：方式（分段控件，只对 Claude）+「问」「取消」。Ctrl+Enter = 问。"""
+    MODES = (("btw", "顺便问", "快，不用工具：Claude 原生 /btw，只凭这段对话的上下文回答，不读文件；"
+                                "不会写进那段对话", "ask"),
+             ("fork", "分叉", "能读文件，慢一些：带着这段对话的全部上下文另起一个一次性会话，"
+                              "可以读文件、跑只读命令；原对话不受影响", "branch"))
 
     def __init__(self, parent, provider: str, title: str, records=()):
         """records=None：从本机记录选，列表由 add_record 逐条填（边读边显示），读完调 loaded。"""
@@ -1954,6 +3102,7 @@ class ForkDialog(theme.Dialog):
         theme.styled(self, "dialog")
         pick = records is None or bool(records)
         self.records = []
+        self.done_loading = records is not None
         lay = self.chrome("顺便问一句")
         self.list = None
         self.status = None
@@ -1965,9 +3114,11 @@ class ForkDialog(theme.Dialog):
             self.head_row.insertWidget(1, self.status)
             self.filter = QLineEdit()
             self.filter.setObjectName("sdd-fork-filter")
-            self.filter.setPlaceholderText("筛选：目录、最后一问、Claude / Codex 或 id 开头")
+            self.filter.setPlaceholderText("搜索")
+            self.filter.setToolTip("目录、最后一问、Claude / Codex 或会话 id 开头；空格分隔 = 同时满足")
             self.filter.setAccessibleName("筛选对话")
             self.filter.setClearButtonEnabled(True)
+            self.filter.addAction(icon("search", theme.MUTED), QLineEdit.LeadingPosition)
             self.filter.textChanged.connect(lambda _t: self._apply_filter())
             lay.addWidget(self.filter)
             self.list = QListWidget()
@@ -1990,25 +3141,13 @@ class ForkDialog(theme.Dialog):
         self.provider = provider
         self.edit = QPlainTextEdit()
         self.edit.setObjectName("sdd-fork-question")
-        self.edit.setPlaceholderText("要问的问题")
+        self.edit.setPlaceholderText("问题")
         self.edit.setMinimumHeight(96)
         lay.addWidget(self.edit, 1 if not pick else 0)
-        self.mode_box = QComboBox()
-        self.mode_box.setObjectName("sdd-fork-mode")
-        self.mode_box.setAccessibleName("方式")
-        self.mode_box.setSizeAdjustPolicy(QComboBox.AdjustToContents)
-        for i, (key, text, tip) in enumerate(self.MODES):
-            self.mode_box.addItem(text, key)
-            self.mode_box.setItemData(i, tip, Qt.ToolTipRole)
-        self.mode_box.currentIndexChanged.connect(
-            lambda i: self.mode_box.setToolTip(self.mode_box.itemData(i, Qt.ToolTipRole) or ""))
-        self.mode_box.setToolTip(self.MODES[0][2])
-        self.mode_label = QLabel("方式")
-        self.mode_label.setProperty("role", "muted")
-        self.mode_label.setBuddy(self.mode_box)
+        self.mode_box = ModeSwitch(self.MODES)
+        self.mode_box.setFixedWidth(200)
         row = QHBoxLayout()
         row.setSpacing(8)
-        row.addWidget(self.mode_label)
         row.addWidget(self.mode_box)
         row.addStretch(1)
         bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
@@ -2021,7 +3160,6 @@ class ForkDialog(theme.Dialog):
         row.addWidget(bb)
         lay.addLayout(row)
         self.ok_btn = bb.button(QDialogButtonBox.Ok)
-        from PySide6.QtGui import QShortcut
         for seq in ("Ctrl+Return", "Ctrl+Enter"):
             QShortcut(QKeySequence(seq), self, activated=self._submit)
         for r in records or ():
@@ -2037,23 +3175,22 @@ class ForkDialog(theme.Dialog):
             self.accept()
 
     def add_record(self, r):
-        import time as _t
+        from .find import short_when
         self.records.append(r)
         where = os.path.basename((r.cwd or "").rstrip("\\/")) or r.cwd or "?"
         label = "Claude" if r.provider == "claude" else "Codex"
-        turns = f"{r.turns} 轮" if r.turns >= 0 else "较长的对话"
-        meta = f"{where} · {label} · {_t.strftime('%m-%d %H:%M', _t.localtime(r.mtime))} · {turns}"
+        meta = f"{where} · {label}" + (f" · {r.turns} 轮" if r.turns >= 0 else "")
+        when = short_when(r.mtime) if r.mtime else ""
         last = " ".join((r.last or "").split()) or "（没有提问）"
-        it = QListWidgetItem(f"{meta} · {last}", self.list)
+        it = QListWidgetItem(f"{last} · {meta} · {when}", self.list)
         it.setData(theme.ListItemDelegate.PRIMARY, last)
         it.setData(theme.ListItemDelegate.META, meta)
-        it.setToolTip(f"{last}\n{meta}\n{r.cwd}")
-        hide = not self._matches(r, meta, last)
+        it.setData(theme.ListItemDelegate.CORNER, when)
+        it.setToolTip(f"{last}\n{meta} · {when}\n{r.cwd}")
+        hide = not self._matches(r, f"{meta} {when}", last)
         self.list.setRowHidden(self.list.count() - 1, hide)
         if self.list.currentRow() < 0 and not hide:
             self.list.setCurrentRow(self.list.count() - 1)
-        if self.status is not None:
-            self.status.setText(f"正在读取…（{len(self.records)} 段）")
         self._sync_ok()
 
     def _matches(self, r, meta, last) -> bool:
@@ -2064,23 +3201,19 @@ class ForkDialog(theme.Dialog):
         return all(w in hay or sid.startswith(w) for w in words)
 
     def _apply_filter(self):
-        shown = 0
+        D = theme.ListItemDelegate
         for i, r in enumerate(self.records):
             it = self.list.item(i)
-            ok = self._matches(r, it.data(theme.ListItemDelegate.META) or "", it.data(theme.ListItemDelegate.PRIMARY) or "")
+            ok = self._matches(r, f"{it.data(D.META) or ''} {it.data(D.CORNER) or ''}", it.data(D.PRIMARY) or "")
             self.list.setRowHidden(i, not ok)
-            shown += ok
         cur = self.list.currentRow()
         if cur < 0 or self.list.isRowHidden(cur):
             first = next((i for i in range(self.list.count()) if not self.list.isRowHidden(i)), -1)
             self.list.setCurrentRow(first)
-        if self.filter.text().strip() and self.status is not None and self.status.text().startswith("共"):
-            self.status.setText(f"共 {len(self.records)} 段 · 筛出 {shown} 段")
-        elif self.status is not None and self.status.text().startswith("共"):
-            self.status.setText(f"共 {len(self.records)} 段")
         self._sync_ok()
 
     def loaded(self, n: int, error: str = ""):
+        self.done_loading = True
         if self.status is None:
             return
         self.status.setProperty("role", "error" if error else "meta")
@@ -2092,7 +3225,7 @@ class ForkDialog(theme.Dialog):
         elif not self.records:
             self.status.setText("没有找到 Claude Code / Codex 对话")
         else:
-            self.status.setText(f"共 {len(self.records)} 段")
+            self.status.setText("")             # 读完了：数量一眼就能从列表看出来，不再写字
             self._apply_filter()
 
     def _sync_ok(self):
@@ -2112,16 +3245,14 @@ class ForkDialog(theme.Dialog):
         """Codex 只有一种（原生分叉 exec fork --ephemeral），选项只对 Claude 显示。"""
         r = self.record()
         kind = r.provider if r is not None else self.provider
-        show = kind == "claude"
-        self.mode_box.setVisible(show)
-        self.mode_label.setVisible(show)
+        self.mode_box.setVisible(kind == "claude")
 
     def result_value(self):
         return self.edit.toPlainText().strip(), (self.mode_box.currentData() or "btw")
 
 
 class Preview(QGraphicsObject):
-    """圆点 / 提示词条上悬停时的预览：提示词、第一张图、回答的开头、状态。
+    """悬停预览：圆点和提示词条显示节点内容，过宽的公式显示原图。
     不随缩放变大变小（ItemIgnoresTransformations）：缩到很小看全局时也读得清；不接鼠标，不挡操作。"""
     W = 360
 
@@ -2129,11 +3260,14 @@ class Preview(QGraphicsObject):
         super().__init__()
         self.c = canvas
         self.node = None
+        self._formula = None
+        self._w = self.W
         self._h = 80.0
         self._qp = _Para()                  # 提示词：最上面，第一行给右上角的时间 / 状态让位
         self._meta = (None, "", MUTED)
         self._a = QTextDocument()
         self._img = None
+        self._rev = 0
         self.setFlag(QGraphicsItem.ItemIgnoresTransformations, True)
         self.setAcceptedMouseButtons(Qt.NoButton)
         self.setAcceptHoverEvents(False)
@@ -2144,13 +3278,15 @@ class Preview(QGraphicsObject):
         n = it.node
         self.prepareGeometryChange()
         self.node = n
+        self._formula = None
+        self._w = self.W
         inner = self.W - 2 * PAD
         self._meta = it._corner()
         self._qp = _Para()
-        self._qp.set((n.prompt or "（只有图）")[:600], _font(13, True), inner,
+        self._qp.set((preview_text(n.prompt) or "（只有图）")[:600], _font(13, True), inner,
                      inner - _corner_width(self._meta) - CORNER_GAP)
         self._a.setDefaultFont(_font(12))
-        ans = _plain(n.answer)[:700] if n.answer else ""
+        ans = preview_text(n.answer)[:700] if n.answer else ""
         if it.running():                     # 进行中：最新进展
             steps = [tuple(s) for s in it.live().get("steps") or ()][-6:]
             ans = "\n".join([it.live_header()] + ["".join(_step_parts(k, t)[:2]) for k, t in steps])
@@ -2174,29 +3310,64 @@ class Preview(QGraphicsObject):
         vw, vh = v.viewport().width(), v.viewport().height()
         x = tl.x() + 10 if tl.x() + 10 + self.W < vw - 8 else br.x() - 10 - self.W
         y = max(8, min(tl.y(), vh - 8 - self._h))
-        self.setPos(v.mapToScene(int(x), int(y)))
+        self._show_at(x, y, QPointF(0 if x >= tl.x() else self.W, 0))
+
+    def show_formula(self, it, pos):
+        image, w, h = it._answer_doc._sdd_wide_formulas[pos]
+        v = self.c.view
+        vw, vh = v.viewport().width(), v.viewport().height()
+        scale = min(1.35, (vw - 2 * PAD - 24) / w, (vh * 0.45 - 2 * PAD) / h)
+        ar = it.answer_rect()
+        shown = ar.width() * v.transform().m11()
+        if scale * w <= shown * 1.08:
+            return
+        self.prepareGeometryChange()
+        self.node = it.node
+        self._formula = image
+        self._w, self._h = w * scale + 2 * PAD, h * scale + 2 * PAD
+        center = QPointF(ar.center().x(), ar.top() + it._line_y(pos) - it._answer_margin() - it.scroll)
+        anchor = v.mapFromScene(it.mapToScene(center))
+        gap = max(20, h * shown / w / 2 + 10)
+        below = anchor.y() + gap + self._h < vh - 8
+        y = anchor.y() + gap if below else anchor.y() - gap - self._h
+        self._show_at(anchor.x() - self._w / 2, y, QPointF(self._w / 2, 0 if below else self._h))
+
+    def _show_at(self, x, y, origin):
+        v = self.c.view
+        x = max(8, min(x, v.viewport().width() - self._w - 8))
+        y = max(8, min(y, v.viewport().height() - self._h - 8))
+        self.setPos(v.mapToScene(round(x), round(y)))
+        self._rev += 1
         was = self.isVisible()
         self.show()
         self.update()
+        comp = getattr(v, "comp", None)
+        if comp is not None:
+            v.viewport().update()
         if not was and motion.enabled():
             # 像 macOS 的弹出框：从靠节点的那个角轻轻放大、淡入
-            self.setTransformOriginPoint(QPointF(0 if x > tl.x() - 1 else self.W, 0))
+            self.setTransformOriginPoint(origin)
             self.setOpacity(0.0)
             self.setScale(0.94)
 
             def step(e):
                 self.setOpacity(min(1.0, e * 1.3))
                 self.setScale(0.94 + 0.06 * e)
+                if getattr(v, "comp", None) is not None:
+                    v.viewport().update()
             motion.animate(("preview", id(self)), 0.22, step, motion.SMOOTH)
 
     def hide(self):
         motion.stop(("preview", id(self)))
+        self._formula = None
         self.setOpacity(1.0)
         self.setScale(1.0)
         super().hide()
+        if getattr(self.c.view, "comp", None) is not None:
+            self.c.view.viewport().update()
 
     def boundingRect(self):
-        return QRectF(-10, -6, self.W + 20, self._h + 24)
+        return QRectF(-10, -6, self._w + 20, self._h + 24)
 
     def paint(self, p: QPainter, opt, widget=None):
         n = self.node
@@ -2204,8 +3375,11 @@ class Preview(QGraphicsObject):
             return
         p.setRenderHint(QPainter.Antialiasing)
         p.setRenderHint(QPainter.SmoothPixmapTransform)
-        b = QRectF(0, 0, self.W, self._h)
+        b = QRectF(0, 0, self._w, self._h)
         _surface(p, b, 12, theme.HOVER_EDGE, 1, lift=1.8)
+        if self._formula is not None:
+            p.drawImage(b.adjusted(PAD, PAD, -PAD, -PAD), self._formula)
+            return
         inner = self.W - 2 * PAD
         it = self.c.items.get(n.id)
         self._qp.draw(p, QPointF(PAD, PAD), INK if n.prompt else MUTED, 4)
@@ -2242,10 +3416,14 @@ class Scene(QGraphicsScene):
         self._tile_key = None
         self._tile = None
         self._zoom_grid = None
+        self._zoom_edges = None
+        self._zoom_nodes = None
+        self._zoom_hot = None      # GPU 视口：热连线（刚动过的）在背景里合并画，静止的才用缓存项
 
     TILE_MAX = 1024         # 贴图边长上限（设备像素）；512 时有的格距找不到够准的格数（整屏误差 1.3px）
 
     @staticmethod
+    @lru_cache(maxsize=64)
     def tile_cells(s: float, limit: int = TILE_MAX):
         """一块贴图放几格：格距 s（设备像素，通常不是整数）。选 N 让 N·s 最接近整数 T，贴图边长 T、格距 T/N。
         这样贴图可以按整数像素平铺（不做缩放取样），铺满 4K 屏累积的误差也不到一个像素。返回 (N, T)。"""
@@ -2267,11 +3445,8 @@ class Scene(QGraphicsScene):
         key = (n, t, bg.rgba(), theme.GRID.rgba(), round(dpr, 3))
         if key != self._tile_key:
             pm = QPixmap(t, t)
-            pm.fill(Qt.transparent)
+            pm.fill(bg)
             q = QPainter(pm)
-            q.setCompositionMode(QPainter.CompositionMode_Source)
-            q.fillRect(0, 0, t, t, bg)
-            q.setCompositionMode(QPainter.CompositionMode_SourceOver)
             q.setRenderHint(QPainter.Antialiasing)
             q.setPen(Qt.NoPen)
             q.setBrush(theme.GRID)
@@ -2298,24 +3473,65 @@ class Scene(QGraphicsScene):
         # 连线：GPU 视口上每条一个 EdgeItem（自己的缓存图，见 CanvasOverlay.sync_edges）；
         # 软件视口上那些项隐藏，在这里一遍画完（0.7.0 的做法）——Windows 内屏 DPR 1.5 实测：连线当场景项时平移每帧绘制 21ms，
         # 隐藏连线 4ms，0.7.0 在背景里画连线 4.3ms。路径和笔还是 sync_edges 算好存在项上的，这里只是画。
-        if not self.c.view.gpu and self.c.edges:
-            p.save()
-            p.setRenderHint(QPainter.Antialiasing)
-            p.setBrush(Qt.NoBrush)
-            for e in self.c.edges.values():
-                if e._br.intersects(rect):
-                    p.setPen(e.pen)
-                    p.drawPath(e.path)
-            p.restore()
+        if (self.c.view._zooming_cache or not self.c.view.gpu) and self.c.edges:
+            # 同色同笔形合并成几条路径再画：软件视口每帧不用逐条换画笔、逐条算相交
+            self._draw_zoom_edges(p, rect)
+        elif self.c._hot_edges:
+            # 动过 / 刚换色的连线仍很热：不逐个走场景项的 paint()，在背景里按笔形合并一次画完
+            self._draw_hot_edges(p, rect)
+
+    def _draw_hot_edges(self, painter, rect):
+        if self._zoom_hot is None:
+            groups = {}
+            for nid in self.c._hot_edges:
+                edge = self.c.edges.get(nid)
+                if edge is None:
+                    continue
+                style = edge.key[-4:]
+                if style not in groups:
+                    groups[style] = edge.pen, QPainterPath()
+                groups[style][1].addPath(edge.path)
+            self._zoom_hot = list(groups.values())
+        painter.save()
+        painter.setBrush(Qt.NoBrush)
+        painter.setRenderHint(QPainter.Antialiasing)
+        for pen, path in self._zoom_hot:
+            painter.setPen(pen)
+            painter.drawPath(path)
+        painter.restore()
+
+    def _draw_zoom_edges(self, painter, rect):
+        """同色、同笔形的连线合并绘制。只有缩放超出已覆盖区域或连线变化时才重新收集。"""
+        if self._zoom_edges is None or not self._zoom_edges[0].contains(rect):
+            dx, dy = rect.width() / 2, rect.height() / 2
+            coverage = rect.adjusted(-dx, -dy, dx, dy)
+            groups = {}
+            for edge in self.c.edges.values():
+                if not coverage.intersects(edge._br):
+                    continue
+                style = edge.key[-4:]       # 活动路径、会话、分叉、颜色
+                if style not in groups:
+                    groups[style] = edge.pen, QPainterPath()
+                groups[style][1].addPath(edge.path)
+            self._zoom_edges = coverage, list(groups.values())
+        painter.save()
+        painter.setBrush(Qt.NoBrush)
+        painter.setRenderHint(QPainter.Antialiasing)
+        for pen, path in self._zoom_edges[1]:
+            painter.setPen(pen)
+            painter.drawPath(path)
+        painter.restore()
 
     def _fill_grid(self, p: QPainter, rect: QRectF, z: float, bg: QColor):
         """在设备像素坐标里铺贴图：画笔只有整数平移、没有缩放，Qt 走直接拷贝的快路径。
         （以前贴图按场景坐标铺：DPR 2 下带缩放变换，逐像素变换取样，Windows 4K 每帧 5～8ms。）"""
-        from PySide6.QtGui import QBrush
+        from PySide6.QtGui import QBrush, QPaintEngine
         dev = p.device()
         dpr = dev.devicePixelRatioF() if dev is not None else 1.0
         world = p.worldTransform()
-        if self.c.view._zooming_cache:
+        # 软件引擎缩放纹理会对整屏做双线性采样。重建小块网格再整数平铺更省，
+        # 也让最后一帧与静止后的网格完全一致。按实际画笔区分，兼顾截图。
+        if self.c.view._zooming_cache and p.paintEngine().type() != QPaintEngine.Type.Raster:
             # A continuously changing zoom would rebuild and upload a different grid texture each frame.
             # Repeat one cell at the current scene scale; return to pixel-aligned dots when zoom settles.
             key = (bg.rgba(), theme.GRID.rgba(), round(dpr * z, 1))
@@ -2352,21 +3568,14 @@ class Scene(QGraphicsScene):
         p.setRenderHint(QPainter.SmoothPixmapTransform, False)
         p.fillRect(dr, br)
 
-    @staticmethod
-    def _device_xform(dpr: float) -> QTransform:
-        """乘上 painter 自带的 DPR 缩放后恰好是单位矩阵（1/dpr·dpr 在浮点下不一定精确等于 1，差一点就会走慢路径）。"""
-        k = 1.0 / dpr
-        for _ in range(4):
-            if k * dpr == 1.0:
-                break
-            k = math.nextafter(k, 2.0 if k * dpr < 1.0 else 0.0)
-        return QTransform.fromScale(k, k)
+    _device_xform = staticmethod(_device_xform)
 
 
 class EdgeItem(QGraphicsItem):
     """父 → 子的一条连线（v0.8.0）。以前所有连线每帧在背景里重算重画（51 个节点约 2ms，GPU 上每条曲线还要 CPU 三角化）；
     现在每条一个场景项、按设备像素缓存：平移时只是贴图，拖一个节点只重画和它相连的几条。
-    不参与点击 / 悬停（shape 为空）：itemAt 照旧只看到节点。"""
+    不参与点击 / 悬停（shape 为空）：itemAt 照旧只看到节点。
+    0.9 起同一份几何（start + segs）也交给 GPU 合成器在着色器里细分。"""
 
     def __init__(self):
         super().__init__()
@@ -2374,6 +3583,8 @@ class EdgeItem(QGraphicsItem):
         self.hot_until = 0.0
         self.path = QPainterPath()
         self.pen = QPen()
+        self.start = None
+        self.segs = None
         self._br = QRectF()
         self.setZValue(0)
         self.setAcceptedMouseButtons(Qt.NoButton)
@@ -2382,7 +3593,7 @@ class EdgeItem(QGraphicsItem):
 
     HOT_S = 0.25              # 刚变过的连线先直接画（拖节点时每帧都在变，每帧重做缓存图反而更贵），静止这么久后再缓存
 
-    def set_edge(self, key, path: QPainterPath, pen: QPen, zooming: bool = False):
+    def set_edge(self, key, path: QPainterPath, pen: QPen, zooming: bool = False, start=None, segs=None):
         if key == self.key:
             return
         if self.key is not None:
@@ -2391,6 +3602,7 @@ class EdgeItem(QGraphicsItem):
                 self.setCacheMode(QGraphicsItem.NoCache)
         self.prepareGeometryChange()
         self.key, self.path, self.pen = key, path, pen
+        self.start, self.segs = start, segs
         w = pen.widthF() / 2 + 2
         self._br = path.boundingRect().adjusted(-w, -w, w, w)
         self.update()
@@ -2408,42 +3620,61 @@ class EdgeItem(QGraphicsItem):
         p.drawPath(self.path)
 
 
+def edge_segments(a: QPointF, ar: QRectF, b: QPointF, br: QRectF):
+    """edge_path 的几何版本：(起点 (x, y), [("L", p) / ("Q", c, p) / ("C", c1, c2, p), ...])。
+    GPU 合成器按同样的控制点在着色器里细分（compositor.cubic_segments）。"""
+    x0, y0 = a.x(), a.y()
+    segs = []
+    R = 9.0
+    dx, dy = b.x() - x0, b.y() - y0
+    if abs(dy) < 6 and dx > 0:
+        return (x0, y0), [("L", (b.x(), b.y()))]
+    if dy > 20 and b.y() > ar.top() + 20:
+        if -2 <= dx <= 180:
+            segs.append(("L", (x0, b.y() - R)))
+            segs.append(("Q", (x0, b.y()), (x0 + min(R, max(dx, 0.1)), b.y())))
+            segs.append(("L", (b.x(), b.y())))
+            return (x0, y0), segs
+        if dx < -2:
+            gy = br.top() - 18
+            lx = min(b.x() - 16, br.left() - 10)
+            if gy > y0 + R:
+                segs.append(("L", (x0, gy - R)))
+                segs.append(("Q", (x0, gy), (x0 - R, gy)))
+                segs.append(("L", (lx + R, gy)))
+                segs.append(("Q", (lx, gy), (lx, gy + R)))
+                segs.append(("L", (lx, b.y() - R)))
+                segs.append(("Q", (lx, b.y()), (lx + R, b.y())))
+                segs.append(("L", (b.x(), b.y())))
+                return (x0, y0), segs
+    if abs(dx) >= abs(dy):
+        c1, c2 = a + QPointF(dx / 2, 0), b - QPointF(dx / 2, 0)
+    else:
+        c1, c2 = a + QPointF(0, dy / 2), b - QPointF(0, dy / 2)
+    return (x0, y0), [("C", (c1.x(), c1.y()), (c2.x(), c2.y()), (b.x(), b.y()))]
+
+
+def edge_path_from(start, segs) -> QPainterPath:
+    path = QPainterPath(QPointF(start[0], start[1]))
+    for seg in segs:
+        kind = seg[0]
+        if kind == "L":
+            path.lineTo(QPointF(*seg[1]))
+        elif kind == "Q":
+            path.quadTo(QPointF(*seg[1]), QPointF(*seg[2]))
+        else:
+            path.cubicTo(QPointF(*seg[1]), QPointF(*seg[2]), QPointF(*seg[3]))
+    return path
+
+
 def edge_path(a: QPointF, ar: QRectF, b: QPointF, br: QRectF) -> QPainterPath:
     """父挂点 a（父节点矩形 ar）→ 子挂点 b（子节点矩形 br）的连线。按两者的相对位置自适应：
     - 同一行（b 在右边、几乎同高）：水平直线；
     - 挂件（b 在下方、往右缩进不远）：从 a 竖直往下、圆角拐向右到 b —— 大纲式；
     - 换行（b 在下方、但在左边）：从 a 往下到 b 那一行上方的空白，沿空白往左，再从 b 的左外侧下到 b；
     - 其他（用户自己拖到别处）：三次曲线，切线沿位移较大的方向。"""
-    path = QPainterPath(a)
-    R = 9.0
-    dx, dy = b.x() - a.x(), b.y() - a.y()
-    if abs(dy) < 6 and dx > 0:
-        path.lineTo(b)
-        return path
-    if dy > 20 and b.y() > ar.top() + 20:
-        if -2 <= dx <= 180:
-            path.lineTo(a.x(), b.y() - R)
-            path.quadTo(QPointF(a.x(), b.y()), QPointF(a.x() + min(R, max(dx, 0.1)), b.y()))
-            path.lineTo(b)
-            return path
-        if dx < -2:
-            gy = br.top() - 18
-            lx = min(b.x() - 16, br.left() - 10)
-            if gy > a.y() + R:
-                path.lineTo(a.x(), gy - R)
-                path.quadTo(QPointF(a.x(), gy), QPointF(a.x() - R, gy))
-                path.lineTo(lx + R, gy)
-                path.quadTo(QPointF(lx, gy), QPointF(lx, gy + R))
-                path.lineTo(lx, b.y() - R)
-                path.quadTo(QPointF(lx, b.y()), QPointF(lx + R, b.y()))
-                path.lineTo(b)
-                return path
-    if abs(dx) >= abs(dy):
-        c1, c2 = a + QPointF(dx / 2, 0), b - QPointF(dx / 2, 0)
-    else:
-        c1, c2 = a + QPointF(0, dy / 2), b - QPointF(0, dy / 2)
-    path.cubicTo(c1, c2, b)
-    return path
+    start, segs = edge_segments(a, ar, b, br)
+    return edge_path_from(start, segs)
 
 
 def travel_speed(d: float) -> float:
@@ -2547,6 +3778,12 @@ class View(QGraphicsView):
         self.gpu_slow = set()          # 实测 GPU 视口跑不动的屏（见 _gpu_gesture_end）
         self._swaps = []               # GPU 平移：每次"挪一下 → 交换完"花的秒数
         self._last_swap = 0.0          # GPU：上一次交换的时刻（见 _keep_warm）
+        self._pan_cache = None
+        self._panned = False
+        self.comp = None               # 0.9 GPU 合成器（QRhiWidget 视口），非合成器视口为 None
+        self.comp_widget = None
+        self.comp_adapter = None
+        self.comp_adapter_desc = ""
         if gpu_wanted():
             self._use_gpu()            # 最好在窗口第一次显示前：之后再换，Qt 会重建整个原生窗口
         self.setRenderHints(QPainter.Antialiasing | QPainter.SmoothPixmapTransform | QPainter.TextAntialiasing)
@@ -2562,10 +3799,14 @@ class View(QGraphicsView):
         self._pan_rem = QPointF()      # pan_by 攒下的不足一个设备像素的位移
         self._zoom_target = None       # 平滑缩放：目标缩放（对数空间里追）
         self._zoom_anchor = QPointF()
+        self._zoom_velocity = 0.0      # 对数倍率 / 秒，滚轮追加目标时保留速度
         self._fling = QPointF()        # 松手后的惯性速度（视口像素 / 秒）
         self._pan_samples = []         # 拖动时最近的 (时刻, 位置)，松手时估算速度
         self._zooming_cache = False
         self._zoom_snap_scale = 1.0
+        self._scroll_node = None
+        self._scroll_strip = None
+        self._scroll_idle = QTimer(self, singleShot=True, interval=100, timeout=self._finish_scroll)
         self._zoom_idle = QTimer(self, singleShot=True, interval=140, timeout=self._end_zoom_cache)
         self._zoom_raw = 0.0           # 橡皮筋：滚轮"推到"的位置（对数，可以越过极限）；显示的是压缩后的
         self._zoom_release = QTimer(self, singleShot=True, interval=self.RUBBER_WAIT, timeout=self._rubber_back)
@@ -2582,7 +3823,7 @@ class View(QGraphicsView):
 
     def check_gpu(self):
         """第一次显示之后：GPU 上下文没建起来（驱动太旧、远程桌面……）就退回软件视口，画布照常可用。"""
-        if not self.gpu:
+        if not self.gpu or self.comp is not None:
             return
         vp = self.viewport()
         if not vp.isVisible() or vp.isValid():
@@ -2595,10 +3836,42 @@ class View(QGraphicsView):
         self._use_raster()
 
     def _use_gpu(self) -> bool:
+        if self.comp is not None:
+            self.comp.detach()
+        self.comp = self.comp_widget = None
+        if compositor.wanted():
+            vp = None
+            try:
+                vp = compositor.make_widget(self)
+            except Exception as exc:
+                try:
+                    from . import diag
+                    diag.exception("canvas.compositor_create", exc)
+                except Exception:
+                    pass
+            if vp is not None:
+                self.setViewport(vp)
+                self._pan_cache = None
+                self.comp = vp.comp
+                self.comp_widget = vp
+                self.gpu = True
+                self.fade = 1.0
+                vp.frameSubmitted.connect(motion.ticker().on_swap)    # 动画跟着显示器的节拍走
+                vp.frameSubmitted.connect(self._pan_swapped)
+                try:
+                    vp.renderFailed.connect(lambda vp=vp: vp._fail(RuntimeError("QRhi render failed")))
+                except Exception:
+                    pass
+                vp.setAutoFillBackground(False)
+                vp.setMouseTracking(True)
+                self.setViewportUpdateMode(QGraphicsView.FullViewportUpdate)
+                return True
         vp = _make_gpu_viewport()
         if vp is None:
             return False
+        from .glpan import PanCache
         self.setViewport(vp)
+        self._pan_cache = PanCache(vp)
         self.gpu = True
         self.fade = 1.0
         vp.frameSwapped.connect(motion.ticker().on_swap)    # 动画跟着显示器的节拍走
@@ -2609,6 +3882,14 @@ class View(QGraphicsView):
         return True
 
     def _use_raster(self):
+        if self._pan_cache is not None:
+            self._pan_cache.release()
+            self._pan_cache = None
+        if self.comp is not None:
+            self.comp.detach()
+        self.comp = self.comp_widget = None
+        self.comp_adapter = None
+        self.comp_adapter_desc = ""
         self.gpu = False
         self.fade = 1.0
         sw = QWidget()
@@ -2617,6 +3898,31 @@ class View(QGraphicsView):
         sw.setAutoFillBackground(False)
         sw.setMouseTracking(True)
         sw.update()
+
+    def rebuild_gpu(self) -> bool:
+        """重建 GPU 视口（换屏 → 换输出显卡）。旧视口由 setViewport 销毁，QRhi 一并释放。"""
+        if self._pan_cache is not None:
+            self._pan_cache.release()
+            self._pan_cache = None
+        if not self._use_gpu():
+            return False
+        for e in getattr(self.c, "edges", {}).values():
+            e.setVisible(self.gpu and not self._zooming_cache)
+        return True
+
+    def compositor_failed(self):
+        """合成器建不起来 / 渲染抛异常：记下这块屏，这次改用软件视口（0.7 路线），画布照常可用。"""
+        if self.comp is None:
+            return
+        scr = self.window().screen() if self.window() is not None else None
+        key = scr.name() if scr is not None else ""
+        self.gpu_slow.add(key)
+        try:
+            from . import diag
+            diag.log("canvas.compositor_failed", screen=key, reason=getattr(self.comp, "fail_reason", ""))
+        except Exception:
+            pass
+        QTimer.singleShot(0, self.c._screen_moved)
 
     def set_gpu(self, on: bool) -> bool:
         """换视口（GPU ↔ 软件）。返回换了没有。顶层窗口要另外重建原生窗口才会真正回到软件合成，见 CanvasOverlay._pick_renderer。"""
@@ -2628,7 +3934,7 @@ class View(QGraphicsView):
         else:
             self._use_raster()
         for e in getattr(self.c, "edges", {}).values():
-            e.setVisible(self.gpu)               # 软件视口上连线画在背景里（Scene.drawBackground）
+            e.setVisible(self.gpu and not self._zooming_cache)
         return True
 
     def gpu_gesture_end(self):
@@ -2654,6 +3960,10 @@ class View(QGraphicsView):
 
     def gpu_info(self) -> str:
         """诊断用：GPU 视口的渲染器名字（软件视口返回空）。"""
+        if self.comp is not None:
+            if self.comp.rhi is None:
+                return "compositor (initializing)"
+            return f"compositor / {self.comp_adapter_desc or self.comp_adapter or 'default adapter'}"
         vp = self.viewport()
         if not self.gpu or not vp.isValid():
             return ""
@@ -2678,18 +3988,29 @@ class View(QGraphicsView):
                 return k
         return 1
 
-    def pan_by(self, dx: float, dy: float):
+    def pan_by(self, dx: float, dy: float) -> bool:
         """内容跟着移动 (dx, dy) 视口像素（拖动、游览、惯性滑行、镜头过渡共用）。
         每次只挪整数个 pan_grain，零头攒到下一次（慢速时不丢步）。原因：视图内部按整数逻辑像素滚动，
         节点的设备坐标缓存遇到不足一个设备像素的位移会整张重画——实测 DPR 2 下游览每秒十几次重画所有展开卡片和圆点；
-        整格位移时直接贴图。"""
+        整格位移时直接贴图。0.9 合成器自己按小数相机参数画，不需要整格对齐，按原样的亚像素位移更顺滑。"""
+        if self.comp is not None:
+            if not dx and not dy:
+                return False
+            z = self.transform().m11()
+            self.translate(dx / z, dy / z)
+            self._panned = True
+            self.viewport().update()
+            return True
         g = self.pan_grain(self.devicePixelRatioF() or 1.0)
         r = self._pan_rem + QPointF(dx, dy)
         ix, iy = round(r.x() / g) * g, round(r.y() / g) * g
         self._pan_rem = QPointF(r.x() - ix, r.y() - iy)
-        if ix or iy:
-            z = self.transform().m11()
-            self.translate(ix / z, iy / z)
+        if not (ix or iy):
+            return False
+        z = self.transform().m11()
+        self.translate(ix / z, iy / z)
+        self._panned = True
+        return True
 
     def zoom_at(self, factor, view_pos):
         self.c.drop_preview(None)            # 预览按视口摆的：缩放 / 平移时先收起
@@ -2704,6 +4025,8 @@ class View(QGraphicsView):
         d = after - before
         self.translate(d.x(), d.y())
         self.c.reposition_overlays()
+        if self.comp is not None:
+            self.viewport().update()
 
     def navigating(self) -> bool:
         """视图正在动：拖动平移、游览、惯性滑行、平滑缩放、镜头过渡。这期间不响应悬停。"""
@@ -2712,18 +4035,47 @@ class View(QGraphicsView):
                 or self._zoom_target is not None or t.has(("fling", id(self))) or t.has(("glide", id(self))))
 
     def bg_dirty(self, moved=None):
-        """连线 / 底色变了：连线在下一帧画之前重算（只有真的变了的那几条重画），背景整个重画一次。"""
+        """局部移动由场景更新节点，软件视口另外擦除旧连线、画上新连线。"""
+        if self.c._layout_moves is not None:
+            if moved is None:
+                self.c._edges_dirty = True
+            else:
+                self.c._layout_moves.update(moved)
+            return
         # 立刻重算（约 0.5ms），不要等到 paintEvent 里：画的过程中改连线会让 Qt 再排一帧——
         # 实测 Windows 拖节点时每次移动画两帧，帧率 164 看着很高，内容其实只有 90 次/秒
         if hasattr(self.c, "edges"):
-            self.c.sync_edges(None if self.c._edges_dirty else moved)
+            if self.c._edges_dirty:
+                moved = None
+            damage = self.c.sync_edges(moved)
+            if damage is not None:
+                transform = self.viewportTransform()
+                vp = self.viewport()
+                for rect in damage:
+                    # 连线的包围盒已含笔宽。再留设备抗锯齿余量，尤其是缩远时。
+                    area = transform.mapRect(rect).toAlignedRect().adjusted(-2, -2, 2, 2)
+                    if vp.rect().intersects(area):
+                        vp.update(area)
+                return
         self.viewport().update()
 
+    def _finish_scroll(self):
+        self._scroll_strip = None
+        item = self.c.items.get(self._scroll_node)
+        self._scroll_node = None
+        if item and item.split:
+            item.update(item.answer_rect().adjusted(-2, 0, 2, 0))
+
     def wheelEvent(self, e):
-        it = self.itemAt(e.position().toPoint())
-        if isinstance(it, NodeItem) and it.can_scroll() and not (e.modifiers() & Qt.ControlModifier):
-            it.scroll_by(e.angleDelta().y() / 2)
-            return
+        it = None if e.modifiers() & Qt.ControlModifier else self.itemAt(e.position().toPoint())
+        if isinstance(it, NodeItem):
+            pos = it.mapFromScene(self.mapToScene(e.position().toPoint()))
+            prompt = bool(it.split and it._prompt_limit and it._prompt_rect.contains(pos))
+            if prompt or it.can_scroll():
+                pixels = e.pixelDelta().y()
+                it.scroll_by(pixels / self.transform().m11() if pixels else e.angleDelta().y() / 2,
+                             prompt, direct=bool(pixels))
+                return
         self.stop_fling()
         self.stop_glide()
         f = 1.0015 ** e.angleDelta().y()
@@ -2776,30 +4128,33 @@ class View(QGraphicsView):
             return False
         z = self.transform().m11()
         lz, lt = math.log(z), math.log(self._zoom_target)
-        nl = motion.approach(lz, lt, dt, 0.075)
-        done = abs(nl - lt) < 0.0015
+        # 与正文滚动共用临界阻尼。反向时立即制动，靠近目标时平滑停稳。
+        nl, self._zoom_velocity = motion.scroll_step(lz, lt, self._zoom_velocity, dt)
+        done = abs(nl - lt) < 0.00025
         if done:
             nl = lt
+            self._zoom_velocity = 0.0
         self.zoom_at(math.exp(nl - lz), self._zoom_anchor.toPoint())
-        self._zoom_idle.start()
         if done:
             self._zoom_target = None
+            self._zoom_idle.start()
         return not done
 
     # ---- 缩放期间：每个节点按"缩放开始时的清晰度"拍一张快照，跟着缩放直接拉伸（每帧不再重排文字）；
     #      停下 140ms 后换回按设备像素缓存，重画一次变清晰。
     #      自己拍快照而不用 Qt 的 ItemCoordinateCache：DPR 2 / 4K 复刻场景每帧 8.6 → 5.5ms。
     def _begin_zoom_cache(self):
-        self._zoom_idle.start()
         if self._zooming_cache:
             return
+        self._zoom_idle.start()
         self._zooming_cache = True
         self._zoom_snap_scale = self.transform().m11() * self.devicePixelRatioF()
         for it in self.c.items.values():
             it._zoom_snap = None                 # 第一次在缩放中画到它时再拍（看不见的不拍）
             it.setCacheMode(QGraphicsItem.NoCache)
-        for e in self.c.edges.values():          # 连线缩放中直接画（每帧按新比例重做缓存图更贵）
-            e.setCacheMode(QGraphicsItem.NoCache)
+        if self.gpu:
+            for e in self.c.edges.values():
+                e.hide()                          # 缩放期间由背景分组画
 
     def _end_zoom_cache(self):
         if self._zoom_target is not None or motion.ticker().has(("glide", id(self))):
@@ -2808,11 +4163,13 @@ class View(QGraphicsView):
         if not self._zooming_cache:
             return
         self._zooming_cache = False
+        self.c.scene._zoom_edges = None
+        self.c.scene._zoom_nodes = None
         for it in self.c.items.values():
             it._zoom_snap = None
-            if not it._hover_anim and it._morph is None:     # 还在悬停 / 形态过渡中的，过渡结束时自己换回
-                it.setCacheMode(QGraphicsItem.DeviceCoordinateCache)
-        for e in self.c.edges.values():
+            it._sync_cache()
+        for nid, e in self.c.edges.items():
+            e.setVisible(self.gpu and nid not in self.c._hot_edges)
             if not e.hot_until:
                 e.setCacheMode(QGraphicsItem.DeviceCoordinateCache)
         self.viewport().update()
@@ -2847,9 +4204,9 @@ class View(QGraphicsView):
 
         def tick(_now, dt):
             v = self._fling
-            self.pan_by(v.x() * dt, v.y() * dt)
+            if self.pan_by(v.x() * dt, v.y() * dt):
+                self.c.reposition_overlays()
             self._fling = v * math.exp(-dt / self.FLING_TAU)
-            self.c.reposition_overlays()
             return math.hypot(self._fling.x(), self._fling.y()) > 14
         motion.ticker().add(("fling", id(self)), tick)
 
@@ -2923,17 +4280,20 @@ class View(QGraphicsView):
     def _travel_tick(self, _now, dt):
         if not self.travel or not self.travel["active"]:
             return False
-        self.travel_step(dt)
-        return True
-
-    def travel_step(self, dt: float):
-        """按当前速度向量移动视图 dt 秒（视图朝箭头方向走 = 场景反向移动）。"""
+        # 鼠标只更新目标。箭头和镜头同一拍提交，低速时即使位移还不够一格也要刷新箭头。
+        changed = self.travel.pop("changed", False)
         v = self.travel_velocity()
-        if v.isNull():
-            return
-        self.pan_by(-v.x() * dt, -v.y() * dt)
-        self.c.reposition_overlays()
-        self.viewport().update()
+        if not v.isNull():
+            self.travel_step(dt, v)
+        if changed:
+            self.viewport().update()
+        return not v.isNull()
+
+    def travel_step(self, dt: float, velocity=None):
+        """按当前速度向量移动视图 dt 秒（视图朝箭头方向走 = 场景反向移动）。"""
+        v = self.travel_velocity() if velocity is None else velocity
+        if not v.isNull() and self.pan_by(-v.x() * dt, -v.y() * dt):
+            self.c.reposition_overlays()
 
     def stop_travel(self):
         was = self.travel is not None and self.travel["active"]
@@ -2944,11 +4304,72 @@ class View(QGraphicsView):
         self.c._update_hint()
         return was
 
+    def _paint_zoom(self):
+        """缩放时快照都在同一平面，按 Qt 的可见顺序一次贴完，省下逐项变换和进出 Python 的开销。"""
+        if self.item_drag or self.c.carry is not None or self.c.preview.isVisible():
+            return False
+        transform = self.viewportTransform()
+        visible = transform.inverted()[0].mapRect(QRectF(self.viewport().rect()))
+        scene = self.c.scene
+        # 只缓存层次和包围盒。节点变动和换层时清除，正文快照由节点自己的 update 作废。
+        if scene._zoom_nodes is None or not scene._zoom_nodes[0].contains(visible):
+            dx, dy = visible.width() / 4, visible.height() / 4
+            area = visible.adjusted(-dx, -dy, dx, dy)
+            nodes = []
+            for it in scene.items(area, Qt.IntersectsItemBoundingRect, Qt.AscendingOrder):
+                if (not isinstance(it, NodeItem) or it._morph or it._lifting or it._lifted or it._hover_anim
+                        or it.opacity() != 1 or it.sceneTransform().type() not in (QTransform.TxNone, QTransform.TxTranslate)):
+                    return False
+                nodes.append((it.sceneBoundingRect(), it))
+            scene._zoom_nodes = area, nodes
+        # 缩远时后来才进入视口的节点按当前分辨率拍，避免以最初特写的倍率拍整棵树。
+        scale = min(self._zoom_snap_scale, transform.m11() * self.devicePixelRatioF() * 1.5)
+        with QPainter(self.viewport()) as painter:
+            painter.setRenderHints(self.renderHints())
+            painter.setWorldTransform(transform)
+            scene.drawBackground(painter, visible)
+            for box, it in scene._zoom_nodes[1]:
+                if visible.intersects(box):
+                    _draw_tiles_rect(painter, it._zoom_image(scale)[0], box)
+        return True
+
+    def invalidate_pan(self):
+        # scene.changed 在平移本身也会触发。只在卡片、连线等实际内容变化时作废。
+        if self._pan_cache is not None:
+            self._pan_cache.invalidate()
+
+    def _paint_navigation(self, e):
+        if (self._pan_cache is not None and self._panned and not self._zooming_cache and self.fade >= 1.0
+                and not self.item_drag and self.c.carry is None and not self.c.preview.isVisible()
+                and self.c._move_anim is None and not self.c._anim.isActive()
+                and len(self.c.items) >= 8 and self.navigating()):
+            return self._pan_cache.paint(self, e)
+        self.invalidate_pan()
+        return self._zooming_cache and self._paint_zoom()
+
+    def hideEvent(self, e):
+        if self._pan_cache is not None:
+            self._pan_cache.release()
+        super().hideEvent(e)
+
     def paintEvent(self, e):
         if self.c._edges_dirty:
             self.c.sync_edges()
-        super().paintEvent(e)
-        if self.c._cfloat is not None:
+        if self.c._waiting and not self.c._anim.isActive():
+            self.c._resume_animation()
+        if self.comp is not None:
+            # 合成器由 QRhiWidget 自己渲染，仍由 QGraphicsView 负责输入和浮层。
+            self.viewport().paintEvent(e)
+            self._panned = False
+            return
+        if self.gpu:
+            painted = self._paint_navigation(e)
+        else:
+            painted = self._zooming_cache and self._paint_zoom()
+        if not painted:
+            super().paintEvent(e)
+        self._panned = False
+        if self.c._cfloat is not None or self.c._tfloat is not None:
             p = QPainter(self.viewport())
             self.c.paint_floating(p)
             p.end()
@@ -2959,52 +4380,83 @@ class View(QGraphicsView):
             p.fillRect(self.viewport().rect(), QColor(0, 0, 0, int(round(255 * self.fade))))
             p.end()
 
-    def _paint_overlays(self):
-        if self.band is not None:
-            p = QPainter(self.viewport())
-            p.setRenderHint(QPainter.Antialiasing)
-            r = QRectF(self.band[0], self.band[1]).normalized()
-            p.setPen(QPen(theme.color("accent", 200), 1))
-            p.setBrush(theme.color("accent", 20))
-            p.drawRoundedRect(r, 6, 6)
-            p.end()
+    def overlay_rect(self):
+        """合成器要烤成贴图的视口浮层（框选、游览箭头）的范围（视口逻辑坐标），没有返回 None。"""
         t = self.travel
-        if not t or not t["active"]:
-            return
-        p = QPainter(self.viewport())
-        p.setRenderHint(QPainter.Antialiasing)
-        o, c = t["origin"], t["cur"]
-        v = c - o
-        d = math.hypot(v.x(), v.y())
-        # 原点：一个空心圈；箭头：从原点到指针，越长越快
-        p.setPen(QPen(theme.color("scrim", 200), 7, Qt.SolidLine, Qt.RoundCap))
-        p.drawLine(o, c)
-        p.setPen(QPen(ACCENT, 3.2, Qt.SolidLine, Qt.RoundCap))
-        p.drawLine(o, c)
-        p.setBrush(Qt.NoBrush)
-        p.drawEllipse(o, 7, 7)
-        if d > 1:
-            ux, uy = v.x() / d, v.y() / d
-            head = min(18.0, 8 + d * 0.08)
-            pts = [c, QPointF(c.x() - ux * head - uy * head * 0.55, c.y() - uy * head + ux * head * 0.55),
-                   QPointF(c.x() - ux * head + uy * head * 0.55, c.y() - uy * head - ux * head * 0.55)]
+        if t and t.get("active"):
+            return QRectF(t["origin"], t["cur"]).normalized().adjusted(-24, -24, 340, 65)
+        if self.band is not None:
+            return QRectF(self.band[0], self.band[1]).normalized().adjusted(-4, -4, 4, 4)
+        return None
+
+    def overlay_key(self):
+        """浮层贴图的内容版本：范围或文字（速度）变了就重画。"""
+        t = self.travel
+        if t and t.get("active"):
+            v = self.travel_velocity()
+            return ("travel", round(t["origin"].x(), 2), round(t["origin"].y(), 2),
+                    round(t["cur"].x(), 2), round(t["cur"].y(), 2), round(v.x()), round(v.y()))
+        if self.band is not None:
+            return ("band", round(self.band[0].x(), 2), round(self.band[0].y(), 2),
+                    round(self.band[1].x(), 2), round(self.band[1].y(), 2))
+        return None
+
+    def _paint_overlays(self, p=None):
+        """画框选和游览箭头。p 为空时自己开 QPainter 画到视口（0.8 路线）；合成器传进来一张离屏贴图的 painter。"""
+        own = p is None
+        if own:
+            p = QPainter(self.viewport())
+        try:
+            if self.band is not None:
+                p.save()
+                p.setRenderHint(QPainter.Antialiasing)
+                r = QRectF(self.band[0], self.band[1]).normalized()
+                p.setPen(QPen(theme.color("accent", 200), 1))
+                p.setBrush(theme.color("accent", 20))
+                p.drawRoundedRect(r, 6, 6)
+                p.restore()
+            t = self.travel
+            if not t or not t["active"]:
+                return
+            p.save()
+            p.setRenderHint(QPainter.Antialiasing)
+            o, c = t["origin"], t["cur"]
+            v = c - o
+            d = math.hypot(v.x(), v.y())
+            # 原点：一个空心圈；箭头：从原点到指针，越长越快
+            p.setPen(QPen(theme.color("scrim", 200), 7, Qt.SolidLine, Qt.RoundCap))
+            p.drawLine(o, c)
+            p.setPen(QPen(ACCENT, 3.2, Qt.SolidLine, Qt.RoundCap))
+            p.drawLine(o, c)
+            p.setBrush(Qt.NoBrush)
+            p.drawEllipse(o, 7, 7)
+            if d > 1:
+                ux, uy = v.x() / d, v.y() / d
+                head = min(18.0, 8 + d * 0.08)
+                pts = [c, QPointF(c.x() - ux * head - uy * head * 0.55, c.y() - uy * head + ux * head * 0.55),
+                       QPointF(c.x() - ux * head + uy * head * 0.55, c.y() - uy * head - ux * head * 0.55)]
+                p.setPen(Qt.NoPen)
+                p.setBrush(ACCENT)
+                p.drawPolygon(QPolygonF(pts))
+            sp = math.hypot(self.travel_velocity().x(), self.travel_velocity().y())
+            txt = f"游览 · {int(sp)} px/s · 松开停止"
+            p.setFont(_font(12, True))
+            tw = p.fontMetrics().horizontalAdvance(txt) + 16
+            box = QRectF(c.x() + 14, c.y() + 10, tw, 22)
             p.setPen(Qt.NoPen)
-            p.setBrush(ACCENT)
-            p.drawPolygon(QPolygonF(pts))
-        sp = math.hypot(self.travel_velocity().x(), self.travel_velocity().y())
-        txt = f"游览 · {int(sp)} px/s · 松开停止"
-        p.setFont(_font(12, True))
-        tw = p.fontMetrics().horizontalAdvance(txt) + 16
-        box = QRectF(c.x() + 14, c.y() + 10, tw, 22)
-        p.setPen(Qt.NoPen)
-        p.setBrush(theme.color("scrim", 220))
-        p.drawRoundedRect(box, 11, 11)
-        p.setPen(INK)
-        p.drawText(box, Qt.AlignCenter, txt)
-        p.end()
+            p.setBrush(theme.color("scrim", 220))
+            p.drawRoundedRect(box, 11, 11)
+            p.setPen(INK)
+            p.drawText(box, Qt.AlignCenter, txt)
+            p.restore()
+        finally:
+            if own:
+                p.end()
 
     # ------------------------------------------------------------ 鼠标
     def mousePressEvent(self, e):
+        if self.c.finder.isVisible():
+            self.c.finder.dismiss()
         self.stop_fling()                 # 按下 = 抓住：滑行和镜头过渡都停在当前位置
         self.stop_glide()
         if self.c.carry is not None:
@@ -3038,8 +4490,6 @@ class View(QGraphicsView):
         super().mousePressEvent(e)
 
     def mouseMoveEvent(self, e):
-        if self.gpu and not e.buttons():
-            self._keep_warm()
         if self.c.carry is not None:
             self.c.move_carry(self.mapToScene(e.position().toPoint()))
             return
@@ -3052,10 +4502,13 @@ class View(QGraphicsView):
             if not self.travel["active"] and math.hypot(v.x(), v.y()) > self.TRAVEL_START:
                 self.travel["active"] = True
                 self.stop_fling()
-                motion.ticker().add(self._travel_key, self._travel_tick)   # 游览本身是交互，不受"关闭动效"影响
                 self.viewport().setCursor(Qt.SizeAllCursor)
                 self.c._update_hint()
-            self.viewport().update()
+            if self.travel["active"]:
+                self.travel["changed"] = True
+                ticker = motion.ticker()
+                if not ticker.has(self._travel_key):
+                    ticker.add(self._travel_key, self._travel_tick)
             return
         if self.band is not None:
             self.band = (self.band[0], QPointF(e.position()))
@@ -3074,22 +4527,22 @@ class View(QGraphicsView):
                 if not self._pan_busy or time.perf_counter() - self._pan_busy > 0.05:
                     self._apply_pan()
                 return
-            self.pan_by(d.x(), d.y())
-            self.c.reposition_overlays()
+            if self.pan_by(d.x(), d.y()):
+                self.c.reposition_overlays()
             return
         super().mouseMoveEvent(e)
 
     def _apply_pan(self):
         d, self._pan_acc = self._pan_acc, QPointF()
-        if d.x() or d.y():
-            self.pan_by(d.x(), d.y())
+        # 缩放比例为 125% / 150% 时，小位移可能只记进余数。没有画面提交就等不到帧交换。
+        if not d.isNull() and self.pan_by(d.x(), d.y()):
             self.c.reposition_overlays()
             self._pan_busy = time.perf_counter()
 
     WARM_S = 0.09
 
     def _keep_warm(self):
-        """GPU 视口：光标在画布上移动、而且已经 90ms 没出过帧时补画一帧（最多约 11 帧/秒，只在动鼠标时）。
+        """GPU 视口：光标在节点上移动、而且已经 90ms 没出过帧时补画一帧（最多约 11 帧/秒，只在动鼠标时）。
         Windows 实测：闲了一会儿之后的第一帧，交换要等约 50ms（显卡 / 合成器从空闲里醒来），连续出帧时只要 6ms；
         点开圆点时这 50ms 全算在"点了没反应"上。人点之前总会先把光标移过去，移动的这一路就把管线保持在醒着的状态。"""
         if time.perf_counter() - self._last_swap > self.WARM_S:
@@ -3112,7 +4565,7 @@ class View(QGraphicsView):
             self.c.right_click(t["item"], e.position().toPoint(), self.viewport().mapToGlobal(e.position().toPoint()))
             return
         if self.band is not None:
-            a, b = self.band
+            a, b = self.band[0], e.position()
             self.band = None
             r = QRectF(self.mapToScene(a.toPoint()), self.mapToScene(b.toPoint())).normalized()
             if r.width() > 2 or r.height() > 2:
@@ -3120,6 +4573,7 @@ class View(QGraphicsView):
             self.viewport().update()
             return
         if self._pan is not None:
+            self._pan_acc += e.position() - self._pan
             self._pan = None
             self._apply_pan()                 # 还没挪的那点位移先挪掉，再开始惯性
             self._pan_busy = 0.0
@@ -3154,10 +4608,13 @@ class Composer(QWidget):
     read = Signal()
     reask = Signal()
     to_tail = Signal()
+    revert_queue = Signal()
     stop_leaf = Signal()
     ime = Signal(bool)        # 输入法开始 / 结束组字
     MAX_W = 600
     LEAF_W = 460
+    INPUT_MIN_H = 50
+    INPUT_MAX_LINES = 6
     PRESET_MAX = 9
     CHIP_CHARS = 20      # 最窄（300px）时一个胶囊也能完整放进一行；更长的自定义预设才截断，全文在提示里
 
@@ -3173,10 +4630,13 @@ class Composer(QWidget):
         top = QHBoxLayout()
         top.setSpacing(6)
         self.ctx_icon = QLabel()
+        self._ctx_icon_key = None
         self.ctx_icon.setFixedSize(16, 16)
         top.addWidget(self.ctx_icon)
         self.label = QLabel()
         self.label.setObjectName("sdd-composer-context")
+        self.label.setTextFormat(Qt.PlainText)
+        self.label.setTextInteractionFlags(Qt.TextSelectableByMouse | Qt.TextSelectableByKeyboard)
         self.label.setProperty("role", "muted")
         self.label.setMinimumWidth(40)
         top.addWidget(self.label, 1)
@@ -3185,7 +4645,7 @@ class Composer(QWidget):
         self.b_undo.clicked.connect(lambda: self.parent().undo_stroke())
         top.addWidget(self.b_undo)
         self.b_read = IconButton("sdd-composer-read", "read", "划线读图", "标出图里可能看不懂的词，不新增节点", "Alt+R",
-                                 text="读图", size=28, icon_px=16)
+                                 size=28, icon_px=16)
         self.b_read.clicked.connect(self.read.emit)
         top.addWidget(self.b_read)
         lay.addLayout(top)
@@ -3193,7 +4653,7 @@ class Composer(QWidget):
         self.edit.setObjectName("sdd-composer-input")
         self.edit.setAccessibleName("问题输入框")
         self.edit.setPlaceholderText("输入问题")
-        self.edit.setFixedHeight(50)
+        self.edit.setFixedHeight(self.INPUT_MIN_H)
         self.edit.setTabChangesFocus(True)       # Tab 走到预设和发送键，而不是插入制表符
         self.edit.installEventFilter(self)
         # 输入框和发送键在同一行：发送键贴着输入框的右下角，预设独占下面一整行（五个一行放得下，不再孤零零折一个）
@@ -3201,15 +4661,21 @@ class Composer(QWidget):
         row.setSpacing(8)
         row.addWidget(self.edit, 1)
         self.b_send = IconButton("sdd-composer-send", "send", "发送", "Shift+回车换行", "Enter",
-                                 text="发送", primary=True, size=30, icon_px=16)
+                                 primary=True, size=34, icon_px=18)
+        self.b_send.setText("发送")  # 保留动作名，默认只画图标
         self.b_send.clicked.connect(lambda: self._send(self.edit.toPlainText()))
         # 0.6.6：Agent 正在答的时候——回车 = 排队（答完自动发），插话 = 现在就送进去（只在 tmux 上可用）
         self.b_steer = IconButton("sdd-composer-steer", "ask", "插话", "Agent 答完之前把这句送进去", "Ctrl+Enter",
                                   text="插话", size=30, icon_px=16)
         self.b_steer.clicked.connect(lambda: self._steer(self.edit.toPlainText()))
         self.b_steer.hide()
+        self.b_revert = IconButton("sdd-composer-revert", "undo", "撤销修改", "保留原消息，继续排队",
+                                   size=30, icon_px=16)
+        self.b_revert.clicked.connect(self.revert_queue.emit)
+        self.b_revert.hide()
         self.steering = False            # 现在是不是"Agent 在答"的状态（Ctrl+回车才有意义）
         row.addWidget(self.b_steer, 0, Qt.AlignBottom)
+        row.addWidget(self.b_revert, 0, Qt.AlignBottom)
         row.addWidget(self.b_send, 0, Qt.AlignBottom)
         lay.addLayout(row)
         bottom = QHBoxLayout()
@@ -3228,15 +4694,15 @@ class Composer(QWidget):
         leaf = QHBoxLayout(self.leaf_box)
         leaf.setContentsMargins(0, 0, 0, 0)
         leaf.setSpacing(6)
-        self.b_tail = IconButton("sdd-composer-to-tail", "ask", "到会话末尾接着问", "回到原来那段会话的末尾提问", "",
-                                 text="到会话末尾接着问", size=28, icon_px=16)
+        self.b_tail = IconButton("sdd-composer-to-tail", "tail", "到会话末尾接着问", "回到原来那段会话的末尾提问", "",
+                                 size=28, icon_px=16)
         self.b_tail.clicked.connect(self.to_tail.emit)
         leaf.addWidget(self.b_tail)
-        self.b_stop = IconButton("sdd-composer-stop-leaf", "stop", "停止", "", "", text="停止", size=28, icon_px=16)
+        self.b_stop = IconButton("sdd-composer-stop-leaf", "stop", "停止", size=28, icon_px=16)
         self.b_stop.clicked.connect(self.stop_leaf.emit)
         leaf.addWidget(self.b_stop)
         self.b_reask = IconButton("sdd-composer-reask", "retry", "再问一次", "同样的问题，新的一片叶子", "",
-                                  text="再问一次", primary=True, size=28, icon_px=16)
+                                  primary=True, size=28, icon_px=16)
         self.b_reask.clicked.connect(self.reask.emit)
         leaf.addWidget(self.b_reask)
         top.addWidget(self.leaf_box)
@@ -3245,6 +4711,28 @@ class Composer(QWidget):
         self.composing = False
         self.presets = []
         self.set_presets(presets)
+        # QPlainTextEdit 的文档高度以实际显示行数计（包括自动换行）。
+        # 等当前输入法事件结束后再调高度，别在文字排版信号里递归地改宽度。
+        self._input_fit = QTimer(self, singleShot=True, timeout=self._fit_input)
+        self.edit.document().documentLayout().documentSizeChanged.connect(self._queue_input_fit)
+
+    def _input_height(self):
+        doc = self.edit.document()
+        lines = min(self.INPUT_MAX_LINES, doc.documentLayout().documentSize().height())
+        height = 2 * (self.edit.frameWidth() + doc.documentMargin()) + lines * self.edit.fontMetrics().lineSpacing()
+        # 行高取整在不同字体下会差一两像素：差一点点 QPlainTextEdit 就认为最后一行看不全、冒出滚动条。留 4px 余量
+        return max(self.INPUT_MIN_H, min(math.ceil(height) + 4, self.parent().height() // 4))
+
+    def _queue_input_fit(self):
+        if self.edit.isVisible() and self.edit.height() != self._input_height():
+            self._input_fit.start()
+
+    def _fit_input(self):
+        if not self.edit.isVisible() or self.edit.height() == self._input_height():
+            return
+        self.fit(self.parent().width() - 32)
+        self.parent().reposition_overlays()
+        self.parent()._refloat()
 
     def showEvent(self, e):
         super().showEvent(e)
@@ -3283,13 +4771,11 @@ class Composer(QWidget):
     def set_context(self, kind: str, text: str, can_read: bool, can_undo: bool, tip: str = ""):
         """kind: draft | branch | session | leaf。上下文图标 + 一行短文字（熟练用户一眼要看的），
         补充说明放在提示里（tip，缺省 = 文字本身）；就地动作按需出现。"""
-        pm = QPixmap(32, 32)
-        pm.fill(Qt.transparent)
-        p = QPainter(pm)
-        draw_icon(p, {"draft": "pen", "session": "terminal"}.get(kind, "branch"), QRectF(0, 0, 32, 32), ACCENT)
-        p.end()
-        pm.setDevicePixelRatio(2)
-        self.ctx_icon.setPixmap(pm)
+        name = {"draft": "pen", "session": "terminal"}.get(kind, "branch")
+        key = name, ACCENT.rgba()
+        if key != self._ctx_icon_key:
+            self.ctx_icon.setPixmap(icon(name, ACCENT).pixmap(self.ctx_icon.size(), 2.0))
+            self._ctx_icon_key = key
         self.label.setToolTip(tip or text)
         fm = self.label.fontMetrics()
         acts = (self.b_read.sizeHint().width() + 6 if can_read else 0) + (34 if can_undo else 0)
@@ -3299,6 +4785,8 @@ class Composer(QWidget):
         self.label.setText(fm.elidedText(text, Qt.ElideRight, max(40, avail)))
         self.b_read.setVisible(can_read)
         self.b_undo.setVisible(can_undo)
+        # 把标签宽度的变化和这次移动合到同一帧，避免 Windows 再上传一次整个软件层。
+        self.layout().activate()
 
     def set_leaf(self, on: bool, pending: bool = False, has_session: bool = False):
         """一次性叶子：输入框、预设、发送键都收起来，换成「再问一次 / 停止 / 到会话末尾接着问」。"""
@@ -3322,21 +4810,33 @@ class Composer(QWidget):
             return
         self.steer.emit(text)
 
-    def set_running(self, on: bool, why_not: str = "", queued: bool = False):
+    def set_running(self, on: bool, why_not: str = "", queued: bool = False, waiting: bool = False):
         """Agent 正在答（on）：显示「插话」，回车改成排队。why_not：不能插话的原因（按钮灰掉，悬停看原因）。
         queued：选中的是一条排队的消息（回车 = 改它）。"""
-        self.steering = on
-        self.b_steer.setVisible(on and not self.leaf)
-        self.b_steer.setEnabled(on and not why_not)
+        self.steering = on and not queued
+        self.b_steer.setVisible(self.steering)
+        self.b_steer.setEnabled(self.steering and not why_not)
         self.b_steer.setToolTip(why_not or "Agent 答完之前把这句送进去（Ctrl+回车）\n"
                                            "终端里只要冒出确认框、输入框里有字，就不按回车")
+        self.b_revert.setVisible(queued)
         if queued:
-            self.edit.setPlaceholderText("改这条排队的消息（回车保存）")
-        elif on:
-            self.edit.setPlaceholderText("Agent 在答：回车 = 排队，答完自动发" +
-                                         ("" if why_not else "；Ctrl+回车 = 插话"))
+            label, tip = "保存", "更新这条排队的消息"
+            self.edit.setPlaceholderText("修改排队内容，回车保存")
+        elif on or waiting:
+            label, tip = "排队", "前面的消息答完后自动发送"
+            self.edit.setPlaceholderText("下一条提问" + (" · Ctrl+回车插话" if on and not why_not else ""))
         else:
+            label, tip = "发送", "Shift+回车换行"
             self.edit.setPlaceholderText("输入问题")
+        if self.b_send.text() != label:
+            self.b_send.setText(label)
+            self.b_send.setAccessibleName(label)
+            self.b_send.setAccessibleDescription(tip)
+            self.b_send.setToolTip(f"{label}（Enter）\n{tip}")
+            compact = not (queued or on or waiting)
+            self.b_send.set_icon_name("send" if compact else ("check" if queued else "queue"))
+            self.b_send.setToolButtonStyle(Qt.ToolButtonIconOnly if compact else Qt.ToolButtonTextBesideIcon)
+            self.b_send.setFixedWidth(self.b_send.height() if compact else self.b_send.sizeHint().width() + 12)
 
     def fit(self, max_w: int):
         """紧凑窗口：宽度随画布收窄；预设完整显示，放不下时折行，高度按折行后计算。
@@ -3344,6 +4844,11 @@ class Composer(QWidget):
         w = max(300, min(self.LEAF_W if self.leaf else self.MAX_W, max_w))
         self.setFixedWidth(w)
         self.layout().activate()
+        if not self.leaf:
+            height = self._input_height()
+            if height != self.edit.height():
+                self.edit.setFixedHeight(height)
+                self.layout().activate()
         h = self.heightForWidth(w)
         self.setFixedHeight(h if h > 0 else self.sizeHint().height())
 
@@ -3360,7 +4865,7 @@ class Composer(QWidget):
         elif obj is self.edit and e.type() == e.Type.FocusOut and self.composing:
             self.composing = False
             self.ime.emit(False)
-        if obj is self.edit and e.type() == e.Type.KeyPress:
+        if obj is self.edit and e.type() == e.Type.KeyPress and not self.composing:
             mods = e.modifiers()
             if e.key() in (Qt.Key_Return, Qt.Key_Enter) and not (mods & Qt.ShiftModifier):
                 if mods & Qt.ControlModifier and self.steering:
@@ -3454,6 +4959,7 @@ class HistoryPanel(QWidget):
         lay.addWidget(self.list)
         self.footer = QLabel()
         self.footer.setProperty("role", "muted")
+        self.footer.setAlignment(Qt.AlignCenter)
         lay.addWidget(self.footer)
         self.setFixedWidth(340)
         self.store = None
@@ -3493,12 +4999,11 @@ class HistoryPanel(QWidget):
             self.load_more()
 
     def _update_footer(self):
+        """只在列表空着时说一句；有结果时不写条数（滚到底自动加载，熟练用户不需要计数）。"""
         n = len(self.matches)
-        if n == 0:
-            msg = "无匹配" if self.search.text().strip() else "还没有划线"
-        else:
-            msg = f"已显示 {self.shown} / {n} 条"      # 滚到底自动加载，不再写"向下滚动加载更多"
+        msg = ("无匹配" if self.search.text().strip() else "还没有划线") if n == 0 else ""
         self.footer.setText(msg)
+        self.footer.setVisible(bool(msg))
 
     def _thumb(self, cid):
         """读取时直接缩放成缩略图（不进画布的大图缓存），几千条历史也不占内存。按屏幕缩放比解码，高 DPI 下不糊。"""
@@ -3518,13 +5023,8 @@ class HistoryPanel(QWidget):
 
     @staticmethod
     def _when(ts: float) -> str:
-        """今天只写时刻；今年写月-日；更早写全年份。"""
-        lt, now = time.localtime(ts), time.localtime()
-        if lt.tm_year == now.tm_year and lt.tm_yday == now.tm_yday:
-            return time.strftime("今天 %H:%M", lt)
-        if lt.tm_year == now.tm_year:
-            return time.strftime("%m-%d %H:%M", lt)
-        return time.strftime("%Y-%m-%d %H:%M", lt)
+        """和画布卡片角落里的时间同一种写法：今天只写时刻；今年写月-日；更早写年月日。"""
+        return _when(ts)
 
     def _item(self, g):
         terms = sorted(g.terms, key=lambda t: -t.confusion)
@@ -3583,7 +5083,7 @@ class HistoryPanel(QWidget):
                 p.setRenderHint(QPainter.Antialiasing)
                 if sel or hov:
                     p.setPen(Qt.NoPen)
-                    p.setBrush(theme.color("accent", 30) if sel else theme.color("btn"))
+                    p.setBrush(theme.selection_fill() if sel else theme.color("btn"))
                     p.drawRoundedRect(r, 8, 8)
                     if sel:
                         p.setBrush(theme.ACCENT)
@@ -3617,9 +5117,19 @@ class HistoryPanel(QWidget):
                 p.setPen(QPen(theme.color("line"), 1))
                 p.setBrush(Qt.NoBrush)
                 p.drawPath(clip)
-                # 文字
+                # 文字：第一行术语（主角），时间缩在右上角；第二行只放钉住数 / 图片缺失
                 tx = tb.right() + 10
-                tw = r.right() - tx - 6
+                tw = r.right() - tx - 10
+                f2 = QFont(opt.font)
+                f2.setPixelSize(11)
+                when = info.get("when", "")
+                ww = QFontMetricsF(f2).horizontalAdvance(when)
+                extra = bool(info.get("note") or info.get("pins"))
+                top = r.center().y() - (19 if extra else 10)
+                l1 = QRectF(tx, top, tw, 20)
+                p.setFont(f2)
+                p.setPen(theme.MUTED)
+                p.drawText(l1, Qt.AlignRight | Qt.AlignVCenter, when)
                 f1 = QFont(opt.font)
                 f1.setPixelSize(13)
                 f1.setBold(not info.get("dim"))
@@ -3629,18 +5139,12 @@ class HistoryPanel(QWidget):
                 if info.get("warn"):
                     c1 = QColor(theme.ERR_TEXT)
                 p.setPen(c1)
-                l1 = QRectF(tx, r.center().y() - 19, tw, 20)
                 p.drawText(l1, Qt.AlignLeft | Qt.AlignVCenter,
-                           fm.elidedText(info.get("terms", ""), Qt.ElideRight, int(tw)))
-                f2 = QFont(opt.font)
+                           fm.elidedText(info.get("terms", ""), Qt.ElideRight, int(max(10.0, tw - ww - 10))))
                 f2.setPixelSize(12)
                 p.setFont(f2)
-                fm2 = p.fontMetrics()
                 l2 = QRectF(tx, r.center().y() + 1, tw, 18)
-                p.setPen(theme.MUTED)
-                when = info.get("when", "")
-                p.drawText(l2, Qt.AlignLeft | Qt.AlignVCenter, when)
-                x = tx + fm2.horizontalAdvance(when) + 10
+                x = tx
                 if info.get("note"):
                     p.setPen(theme.DANGER)
                     p.drawText(QRectF(x, l2.top(), tw, l2.height()), Qt.AlignLeft | Qt.AlignVCenter, info["note"])
@@ -3713,18 +5217,22 @@ class Lightbox(QWidget):
         h = QHBoxLayout(bar)
         h.setContentsMargins(6, 4, 6, 4)
         h.setSpacing(2)
-        # 上一张 / 下一张：图标集里没有左右箭头，这里就地画一个 V 形（随主题重画）
-        self.b_prev = IconButton("sdd-lightbox-prev", "undo", "上一张", "", "←", size=30, icon_px=16)
-        self.b_next = IconButton("sdd-lightbox-next", "send", "下一张", "", "→", size=30, icon_px=16)
-        for b, d in ((self.b_prev, -1), (self.b_next, 1)):
-            b.refresh_icon = (lambda b=b, d=d: b.setIcon(self._chevron(d)))
-            b.refresh_icon()
+        self.b_prev = IconButton("sdd-lightbox-prev", "previous", "上一张", "", "←", size=30, icon_px=16)
+        self.b_next = IconButton("sdd-lightbox-next", "next", "下一张", "", "→", size=30, icon_px=16)
         self.b_out = IconButton("sdd-lightbox-zoomout", "zoomout", "缩小", "", "-", size=30, icon_px=16)
         self.b_in = IconButton("sdd-lightbox-zoomin", "zoomin", "放大", "", "+", size=30, icon_px=16)
+        # 适应 / 1:1 是一对视图状态，放进同一条底槽：选中 = 浅一档的底，强调色只留给动作
         self.b_fit = IconButton("sdd-lightbox-fit", "fit", "适应窗口", "整张放进窗口，不超过原始大小", "0",
-                                text="适应", size=30, icon_px=16, checkable=True)
+                                size=26, icon_px=15, checkable=True, segment=True)
         self.b_actual = IconButton("sdd-lightbox-actual", "image", "原始分辨率", "一个图像像素 = 一个屏幕像素",
-                                   "1", text="1:1", size=30, icon_px=16, checkable=True)
+                                   "1", size=26, icon_px=15, checkable=True, segment=True)
+        view_box = QFrame()
+        view_box.setProperty("role", "segment")
+        pair = QHBoxLayout(view_box)
+        pair.setContentsMargins(2, 2, 2, 2)
+        pair.setSpacing(2)
+        pair.addWidget(self.b_fit)
+        pair.addWidget(self.b_actual)
         self.info = QLabel()
         self.info.setObjectName("sdd-lightbox-info")
         self.info.setProperty("role", "muted")
@@ -3738,9 +5246,10 @@ class Lightbox(QWidget):
         self.b_actual.clicked.connect(lambda: self.actual())
         self.b_close.clicked.connect(self.close_box)
         self.sep_nav = _sep()
-        for w in (self.b_prev, self.b_next, self.sep_nav, self.b_out, self.b_in, self.b_fit, self.b_actual, _sep(),
+        for w in (self.b_prev, self.b_next, self.sep_nav, self.b_out, self.b_in, view_box, _sep(),
                   self.info, self.b_close):
             h.addWidget(w)
+        h.insertSpacing(h.indexOf(view_box), 4)
         self.bar = bar
         self.slider = QSlider(Qt.Horizontal, self)
         self.slider.setObjectName("sdd-lightbox-frame")
@@ -3749,33 +5258,6 @@ class Lightbox(QWidget):
         self.slider.valueChanged.connect(self._set_frame)
         theme.styled(self.slider)
         self.hide()
-
-    @staticmethod
-    def _chevron(d: int):
-        """左右 V 形图标：与图标集同一套 24 网格、1.9 线宽、圆头。"""
-        from PySide6.QtGui import QIcon
-
-        def pm(color, dpr=2.0, px=16):
-            out = QPixmap(int(px * dpr), int(px * dpr))
-            out.fill(Qt.transparent)
-            q = QPainter(out)
-            q.setRenderHint(QPainter.Antialiasing)
-            s = px * dpr / 24.0
-            q.scale(s, s)
-            q.setPen(QPen(color, 1.9, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
-            pts = [QPointF(14.5, 5.5), QPointF(8, 12), QPointF(14.5, 18.5)] if d < 0 else \
-                [QPointF(9.5, 5.5), QPointF(16, 12), QPointF(9.5, 18.5)]
-            q.drawPolyline(QPolygonF(pts))
-            q.end()
-            out.setDevicePixelRatio(dpr)
-            return out
-
-        ic = QIcon()
-        ic.addPixmap(pm(QColor(theme.INK)), QIcon.Normal)
-        dis = QColor(theme.INK)
-        dis.setAlpha(90)
-        ic.addPixmap(pm(dis), QIcon.Disabled)
-        return ic
 
     # ------------------------------------------------------------ 图
     def cap(self):
@@ -3879,7 +5361,8 @@ class Lightbox(QWidget):
             self._fit_bar()
             return
         pct = round(self.scale * self.dpr() * 100)
-        txt = f"{pm.width()}×{pm.height()} · {pct}%"     # 1:1 由按钮的按下态表示，不再另写"原始分辨率"
+        txt = f"{pct}%"          # 像素尺寸挪进提示；1:1 由按钮的按下态表示
+        self.info.setToolTip(f"{pm.width()} × {pm.height()}")
         if multi:
             txt = f"{self.index + 1}/{len(self.items)} · " + txt
         cap = self.cap()
@@ -3888,14 +5371,14 @@ class Lightbox(QWidget):
             txt += f" · {frame_time(cap.frame_times, self.frame, cap.fps):.1f}s"
         self.info.setText(txt)
         self.b_fit.setChecked(self.fitted)
-        self.b_actual.setChecked(self.at_actual())
+        self.b_actual.setChecked(self.at_actual() and not self.fitted)   # 小图适应时恰好 100%：只亮一个
         self._fit_bar()
 
     def _fit_bar(self):
         """文字变长时工具条跟着变宽并保持居中（以前会把"200%"截成"200"）。
         信息区留出稳定的最小宽度，缩放时工具条不会左右跳。"""
         cap = self.cap()
-        sample = ("88/88 · " if len(self.items) > 1 else "") + "8888×8888 · 800%" + \
+        sample = ("88/88 · " if len(self.items) > 1 else "") + "800%" + \
             (" · 888.8s" if cap is not None and cap.kind == "video" else "")
         self.info.setMinimumWidth(self.info.fontMetrics().horizontalAdvance(sample) + 8)
         self.bar.adjustSize()
@@ -4115,7 +5598,7 @@ class CanvasOverlay(QWidget):
     TIDY_SCALE_TIP = "手动设的圆点 / 词条 / 卡片 / 展开都回到自动"
     LEAF_NO_FOLLOWUP = "一次性提问不能接着问：到会话末尾问，或者再问一次"
 
-    def __init__(self, store, settings, client_fn):
+    def __init__(self, store, settings, client_fn, *, autosave=True):
         super().__init__(None, Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
         self.setAttribute(Qt.WA_TranslucentBackground)
         self.setWindowTitle("说的道理")
@@ -4125,18 +5608,24 @@ class CanvasOverlay(QWidget):
         self.settings = settings
         self.client_fn = client_fn
         self.items: dict[str, NodeItem] = {}
+        self._children = {}
+        self._active_path = set()
+        self._layout_moves = None
         self._pix: dict[str, QPixmap] = {}
         self._vcache: dict = {}
         self._readers: dict = {}
         self.selected_id = None
         self.active_id = None
         self.picked: set = set()   # 0.6.0 多选（Ctrl+单击 / Ctrl+拖选）：一起拖动、整理、改显示
+        self._found_id = None       # 搜索结果临时展开，离开后恢复原来形态
         self.carry = None          # {"capture_id", "ghost"}
         self._tasks = {}
         self._dirty = set()
         self.sessions = None       # SessionManager（App 注入；没有时会话功能不可用）
         self._tidy_undo = None     # 上一次整理前的 {nid: (x, y, mode, w, h)}
         self._move_anim = None
+        self._move_ids = set()
+        self._move_callbacks = []
         self._fading_out = False   # 正在淡出（还没真的隐藏）
         self._flash_text = ""
 
@@ -4149,6 +5638,7 @@ class CanvasOverlay(QWidget):
         self.preview = Preview(self)
         self.scene.addItem(self.preview)
         self._preview_for = None
+        self._formula_pos = None
         self._preview_timer = QTimer(self, singleShot=True, interval=PREVIEW_DELAY, timeout=self._show_preview)
 
         self.composer = Composer(self, settings.presets)
@@ -4158,12 +5648,23 @@ class CanvasOverlay(QWidget):
         self.composer.reask.connect(lambda: self.selected_id and self.refork(self.selected_id))
         self.composer.stop_leaf.connect(lambda: self.selected_id and self.stop_fork_node(self.selected_id))
         self.composer.to_tail.connect(self._leaf_to_tail)
+        self.composer.revert_queue.connect(self._revert_queue_edit)
         self.composer.hide()
         self.edges: dict[str, EdgeItem] = {}      # 子节点 id -> 它和父节点之间的连线
+        self._hot_edges: set[str] = set()         # GPU 视口里刚动过的连线：隐藏场景项，改由背景合并画
         self._edges_dirty = True
+        self._items_rev = 0            # 节点集合 / 叠放变了的版本（合成器据此重排图层）
+        self._edge_rev = 0             # 连线几何 / 颜色变了的版本
         self._edge_cool = QTimer(self, singleShot=True, interval=120, timeout=self._cool_edges)
         self._cfloat = None            # 移动中代替输入框的贴图（见 _float_composer）
+        self._composer_side = 0
         self._float_timer = QTimer(self, singleShot=True, interval=self.FLOAT_SETTLE, timeout=self._settle_composer)
+        self._tfloat = None            # 移动中代替工具条的贴图（软件视口，见 _float_toolbar）
+        self._tfloat_timer = QTimer(self, singleShot=True, interval=self.FLOAT_SETTLE, timeout=self._settle_toolbar)
+        self._input_meta = None
+        self.composer.edit.textChanged.connect(self._remember_input)
+        self.composer.edit.cursorPositionChanged.connect(self._remember_caret)
+        self.composer.edit.selectionChanged.connect(self._remember_caret)
         self.composer.edit.textChanged.connect(self._refloat)
         self.composer.edit.cursorPositionChanged.connect(self._refloat)
         self.composer.ime.connect(lambda on: on and self._cfloat is not None and self._unfloat_now())
@@ -4175,21 +5676,40 @@ class CanvasOverlay(QWidget):
         self.history.hide()
 
         self.toolbar = self._make_toolbar()
+        self.finder = FindPanel(self)
+        self.finder.chosen.connect(self._visit_result)
+        QShortcut(QKeySequence.Find, self, activated=self.open_find)
         self.hint = QLabel(self)
         self.hint.setObjectName("sdd-canvas-hint")
         self.hint.setStyleSheet(theme.hint_css())
+        self.hint.setContentsMargins(12, 0, 12, 0)
+        self.hint.setTextFormat(Qt.PlainText)
         self.hint.setAlignment(Qt.AlignCenter)
+        self.hint.hide()
         self.hint.setWordWrap(True)
         self.hint.setAttribute(Qt.WA_TransparentForMouseEvents)
         self.lightbox = Lightbox(self)
         self._flash_timer = QTimer(self, singleShot=True, interval=4000, timeout=self._clear_flash)
         theme.subscribe(self._on_theme)
 
-        self._save_timer = QTimer(self, singleShot=True, interval=700, timeout=self.store.save)
-        self._flush = QTimer(self, singleShot=True, interval=60, timeout=self._flush_dirty)
+        self._save_task = None
+        self._save_timer = QTimer(self, singleShot=True, interval=700, timeout=self._save_canvas) if autosave else None
+        self._session_sync = QTimer(self, singleShot=True, interval=0, timeout=self.sync)
+        self._flush = QTimer(self, singleShot=True, interval=FLUSH_MS, timeout=self._flush_dirty)
+        self.math_pool = QThreadPool(self)
+        self.math_pool.setMaxThreadCount(1)
+        self._waiting = []
         self._anim = QTimer(self, interval=400, timeout=self._animate)
         self.sync()
         self._center_initial()
+
+    def shutdown_typesetting(self):
+        """在画布和 Qt 字体资源开始销毁前结束两种文档的排版。"""
+        for item in self.items.values():
+            item._cancel_math()
+            item._reset_prompt_doc()
+        # 取消的任务仍需走完投递，以便 Task 释放引用。排版线程不等待 UI 事件。
+        self.math_pool.waitForDone()
 
     # ------------------------------------------------------------ 外壳
     def _make_toolbar(self):
@@ -4201,8 +5721,8 @@ class CanvasOverlay(QWidget):
         w.setAttribute(Qt.WA_StyledBackground)
         theme.styled(w)
         h = QHBoxLayout(w)
-        h.setContentsMargins(6, 4, 6, 4)
-        h.setSpacing(2)
+        h.setContentsMargins(4, 4, 4, 4)
+        h.setSpacing(0)
         s = self.settings
         self.b_capture = IconButton("sdd-canvas-capture", "capture", "截图提问", self.TIP_CAPTURE, s.hotkey_capture)
         self.b_capture.clicked.connect(lambda: self.request_capture.emit("capture"))
@@ -4213,6 +5733,8 @@ class CanvasOverlay(QWidget):
         b_hist = IconButton("sdd-canvas-history", "history", "划线历史", "", "H", checkable=True)
         b_hist.toggled.connect(self.toggle_history)
         self.b_hist = b_hist
+        self.b_find = IconButton("sdd-canvas-find", "search", "查找节点", "搜索提问与回答", "Ctrl+F")
+        self.b_find.clicked.connect(self.open_find)
         self.b_fit = IconButton("sdd-canvas-fit", "fit", "全景", "显示全部节点", "F")
         self.b_fit.clicked.connect(self.fit_all)
         self.b_mid = IconButton("sdd-canvas-middle", "mouse", "中键截图模式",
@@ -4244,6 +5766,7 @@ class CanvasOverlay(QWidget):
         self.provider_label = QToolButton()
         self.provider_label.setObjectName("sdd-canvas-provider")
         self.provider_label.setProperty("status", True)
+        self.provider_label.setIconSize(QSize(12, 12))
         self.provider_label.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
         self.provider_label.setFocusPolicy(Qt.StrongFocus)
         self.provider_label.setCursor(Qt.PointingHandCursor)
@@ -4252,9 +5775,15 @@ class CanvasOverlay(QWidget):
         self.b_settings.clicked.connect(self.request_settings.emit)
         self.b_close = IconButton("sdd-canvas-close", "close", "隐藏画布", "", "Esc")
         self.b_close.clicked.connect(lambda: self.hide_canvas(animate=True))
-        for x in (self.b_capture, self.b_record, self.b_read, self.b_session, _sep(), b_hist, self.b_fit,
-                  self.b_tidy, self.b_mid, _sep(), self.provider_label, self.b_settings, self.b_close):
-            h.addWidget(x)
+        for group in ((self.b_capture, self.b_record, self.b_read, self.b_session),
+                      (self.b_find, b_hist, self.b_fit, self.b_tidy, self.b_mid),
+                      (self.provider_label, self.b_settings, self.b_close)):
+            if h.count():
+                h.addSpacing(2)
+                h.addWidget(_sep())
+                h.addSpacing(2)
+            for button in group:
+                h.addWidget(button)
         return w
 
     def provider_status(self):
@@ -4263,7 +5792,7 @@ class CanvasOverlay(QWidget):
         p = self.settings.effective_provider
         if p in ("claude-cli", "codex-cli"):
             info = REGISTRY.infos.get(p.split("-")[0])
-            short = {"claude-cli": "Claude CLI", "codex-cli": "Codex CLI"}[p]
+            short = {"claude-cli": "Claude", "codex-cli": "Codex"}[p]       # CLI / API 的区别写在提示里
             full = info.label() if info else p
             if self.settings.provider != p:
                 full += " · 自动选择"
@@ -4273,14 +5802,15 @@ class CanvasOverlay(QWidget):
         elif p == "mock":
             short, full, level = "演示", "离线演示模式 · 无 Key、未检测到已登录的 CLI，回答是假的", "warn"
         else:
-            short = {"anthropic": "Claude API", "openai": "OpenAI 兼容"}.get(p, p)
-            full = f"{short} · {self.settings.chat_model}"
+            name = {"anthropic": "Claude API", "openai": "OpenAI 兼容接口"}.get(p, p)
+            short = {"anthropic": "Claude", "openai": "OpenAI"}.get(p, p)
+            full = f"{name} · {self.settings.chat_model}"
             level = "ok" if self.settings.key_for(p) or p == "openai" else "err"
         return short, full, level
 
     def update_provider_label(self):
         short, full, level = self.provider_status()
-        col = {"ok": QColor("#3ecf8e"), "warn": theme.GLOSS, "err": theme.DANGER}[level]
+        col = {"ok": theme.OK, "warn": theme.GLOSS, "err": theme.DANGER}[level]
         b = self.provider_label
         b.setIcon(status_dot(col))
         b.setText(short)
@@ -4300,8 +5830,25 @@ class CanvasOverlay(QWidget):
         self._update_hint()
 
     def _place_toolbar(self):
+        # 先按标准尺寸排。空间不足时模型名留在提示里，极窄时才收紧图标间距。
+        self._unfloat_toolbar()                   # 移动中正用贴图代替：先放回真的，再按新内容重排
+        buttons = self.toolbar.findChildren(IconButton)
+        available = self.width() - 32
+        for button in buttons:
+            button.setFixedSize(theme.BTN, theme.BTN)
+        self.provider_label.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
         self.toolbar.adjustSize()
-        self.toolbar.move(self.width() - self.toolbar.width() - 16, 16)
+        if self.toolbar.width() > available:
+            self.provider_label.setToolButtonStyle(Qt.ToolButtonIconOnly)
+            self.toolbar.adjustSize()
+            excess = self.toolbar.width() - available
+            if excess > 0:
+                size = max(24, theme.BTN - math.ceil(excess / len(buttons)))
+                for button in buttons:
+                    button.setFixedSize(size, size)
+                self.toolbar.adjustSize()
+        margin = max(0, min(16, (self.width() - self.toolbar.width()) // 2))
+        self.toolbar.move(self.width() - self.toolbar.width() - margin, 16)
 
     def resizeEvent(self, e):
         self.view.setGeometry(self.rect())
@@ -4312,8 +5859,9 @@ class CanvasOverlay(QWidget):
         top = 16 if hw + self.toolbar.width() + 48 <= self.width() else self.toolbar.geometry().bottom() + 8
         self.history.setFixedHeight(self.height() - top - 16)
         self.history.move(16, top)
-        # 两行高：较长的通知（例如终端没接上时的接入命令）折行显示，而不是被截掉；单行时位置不变
-        self.hint.setGeometry(32, self.height() - 96, max(0, self.width() - 64), 42)
+        if self.finder.isVisible():
+            self.finder.reposition()
+        self._place_hint()
         if self.lightbox.isVisible():
             self.lightbox.setGeometry(self.rect())
         self.reposition_overlays()
@@ -4385,6 +5933,7 @@ class CanvasOverlay(QWidget):
         if self.view.gpu:
             gpu_alpha_window(self.winId())
         exclude_from_capture(self.winId())
+        motion.prefer_screen(self.screen())      # 帧时钟按画布所在的这块屏的刷新率走
         self.raise_()
         self.activateWindow()
         force_foreground(self.winId())
@@ -4421,25 +5970,79 @@ class CanvasOverlay(QWidget):
             self._native_setup()
 
     def _pick_renderer(self, scr) -> bool:
-        """按要去的那块屏选视口：屏幕由 GL 那块显卡输出、也没实测过跑不动 → GPU；否则软件（0.7 的路线）。
+        """按要去的那块屏选视口：0.9 合成器用 D3D11 按屏幕输出显卡选适配器（dxgi.select_for_screen），每块屏都走 GPU；
+        SDD_COMPOSITOR=0 时退回 0.8 的 OpenGL 视口（只在 GL 那块显卡输出屏幕、也没实测过跑不动时用），否则软件。
         GPU → 软件时必须重建原生窗口：Qt 不会把已经是 OpenGL 表面的顶层窗口改回来，留着的话软件视口的每一帧
         还要经 GL 合成一遍。返回换了没有。"""
         if not gpu_wanted():
             return False
         key = scr.name() if scr is not None else ""
-        want = key not in self.view.gpu_slow and screen_gpu_ok(scr)
-        if want == self.view.gpu:
+        view = self.view
+        if compositor.wanted():
+            idx, desc = dxgi.adapter_for_screen(scr)
+            want = key not in view.gpu_slow and (idx is not None or screen_gpu_ok(scr))
+            if want:
+                if view.gpu and view.comp is not None and view.comp_adapter == idx:
+                    return False
+                if self.isVisible():
+                    self.hide()
+                motion.stop(("canvas-fade", id(self)))
+                self._set_opacity(1.0)
+                idx, desc = dxgi.select_for_screen(scr)       # 必须在创建 RHI 之前（含 SDD_COMPOSITOR_ADAPTER 覆盖）
+                # QRhi 由顶层窗口的 backing store 持有，单换视口仍会沿用第一块显卡。
+                if self.windowHandle() is not None:
+                    if view.gpu:
+                        view.set_gpu(False)
+                    self.destroy()
+                ok = view.rebuild_gpu() if view.gpu else view.set_gpu(True)
+                if not ok:
+                    if view.gpu:
+                        view.set_gpu(False)
+                    if self.windowHandle() is not None:
+                        self.destroy()
+                    try:
+                        from . import diag
+                        diag.log("canvas.renderer", screen=key, gpu=False, compositor=False)
+                    except Exception:
+                        pass
+                    return True
+                view.comp_adapter = idx
+                view.comp_adapter_desc = desc
+                try:
+                    from . import diag
+                    diag.log("canvas.renderer", screen=key, gpu=True, compositor=True,
+                             adapter=desc, adapter_index=idx)
+                except Exception:
+                    pass
+                return True
+            if not view.gpu:
+                return False
+            if self.isVisible():
+                self.hide()
+            motion.stop(("canvas-fade", id(self)))
+            self._set_opacity(1.0)
+            view.set_gpu(False)
+            if self.windowHandle() is not None:
+                self.destroy()
+            try:
+                from . import diag
+                diag.log("canvas.renderer", screen=key, gpu=False, compositor=False)
+            except Exception:
+                pass
+            return True
+        want = key not in view.gpu_slow and screen_gpu_ok(scr)
+        if want == view.gpu:
             return False
         if self.isVisible():
             self.hide()
         motion.stop(("canvas-fade", id(self)))
         self._set_opacity(1.0)
-        self.view.set_gpu(want)
+        view.set_gpu(want)
         if not want and self.windowHandle() is not None:
             self.destroy()
         try:
             from . import diag
-            diag.log("canvas.renderer", screen=key, gpu=self.view.gpu)
+            diag.log("canvas.renderer", screen=key, gpu=view.gpu)
         except Exception:
             pass
         return True
@@ -4462,7 +6065,9 @@ class CanvasOverlay(QWidget):
                         # Windows 上 Qt 的屏幕原点不缩放、尺寸按 DPR 缩放（见 winhooks.physical_to_logical）
                         adapter=screen_adapter(int(g.x() + g.width() * dpr / 2), int(g.y() + g.height() * dpr / 2)))
             # 渲染器名来自启动时的离屏探测（gl_renderer），不碰画布窗口的 GL 上下文
-            info.update(gl=_GL_RENDERER or "", gpu=self.view.gpu)
+            info.update(gl=_GL_RENDERER or "", gpu=self.view.gpu, compositor=self.view.comp is not None,
+                        adapter_index=self.view.comp_adapter, adapter_desc=self.view.comp_adapter_desc,
+                        renderer=self.view.gpu_info())
             self.gpu_route = info
             diag.log("canvas.gpu_route", **info)
         except Exception:
@@ -4470,11 +6075,15 @@ class CanvasOverlay(QWidget):
 
     def hide_canvas(self, animate: bool = False):
         """animate=True：用户自己收起（Esc / 关闭键 / 快捷键）时淡出。程序为了截图而隐藏时必须立即消失（不截到自己）。"""
+        if self.finder.isVisible():
+            self.finder.dismiss()
+        self.drop_preview(None)
         self.cancel_carry()
         self._anim.stop()
         self.view.stop_travel()
         self.view.stop_fling()
         self.view.stop_glide()
+        self._unfloat_toolbar()
         if self.lightbox.isVisible():
             self.lightbox._finish_close()
         self._drop_empty_draft()
@@ -4494,7 +6103,9 @@ class CanvasOverlay(QWidget):
             self._set_opacity(1.0)
         if self.sessions is not None:
             self.sessions.active = False
-        self.store.save()
+        if self._save_timer is not None:
+            self._save_timer.stop()
+            self._save_canvas()
 
     def toggle(self):
         if self.isVisible() and self.isActiveWindow() and not self._fading_out:
@@ -4506,7 +6117,9 @@ class CanvasOverlay(QWidget):
         k, mods = e.key(), e.modifiers()
         sel = self.selected_id
         if k == Qt.Key_Escape:
-            if self.view.travel is not None:
+            if self.finder.isVisible():
+                self.finder.dismiss()
+            elif self.view.travel is not None:
                 self.view.stop_travel()
             elif self.carry is not None:
                 self.cancel_carry()
@@ -4514,15 +6127,23 @@ class CanvasOverlay(QWidget):
                 self.clear_picks()
             else:
                 self.hide_canvas(animate=True)
-        elif k == Qt.Key_A and mods & Qt.ControlModifier and not self.composer.edit.hasFocus():
+        elif e.matches(QKeySequence.SelectAll) and not self.composer.edit.hasFocus():
             self.pick_many(list(self.items))
-        elif k == Qt.Key_Z and mods & Qt.ControlModifier:
+        elif e.matches(QKeySequence.Undo):
             if not self.undo_stroke():
                 self.undo_tidy()
+        elif e.matches(QKeySequence.Paste) and sel and self.composer.edit.isVisible():
+            self.composer.edit.setFocus()
+            self.composer.edit.paste()
+        elif e.matches(QKeySequence.Find):
+            self.open_find()
+        elif k == Qt.Key_L and mods == (Qt.ControlModifier | Qt.ShiftModifier):
+            self.tidy("scale")
+        elif mods & (Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier):
+            # 编辑器或系统未消费的组合键不能触发画布的同名单键操作。
+            super().keyPressEvent(e)
         elif k == Qt.Key_L:
-            if mods & Qt.ControlModifier and mods & Qt.ShiftModifier:
-                self.tidy("scale")
-            elif mods & Qt.ShiftModifier:
+            if mods & Qt.ShiftModifier:
                 self.tidy("all")
             elif len(self.picked) > 1:
                 self.tidy("selection")
@@ -4531,7 +6152,7 @@ class CanvasOverlay(QWidget):
         elif k == Qt.Key_Delete and sel and not self.picked:
             self.delete_node(sel)
         elif k in (Qt.Key_1, Qt.Key_2, Qt.Key_3, Qt.Key_4, Qt.Key_0) and (sel or self.picked) \
-                and not (mods & Qt.AltModifier):
+                and not (mods & Qt.ShiftModifier):
             m = {Qt.Key_1: "dot", Qt.Key_2: "card", Qt.Key_3: "open", Qt.Key_4: "prompt", Qt.Key_0: "auto"}[k]
             self._set_mode_many(self.picked or {sel}, m)
         elif k == Qt.Key_F:
@@ -4549,7 +6170,7 @@ class CanvasOverlay(QWidget):
         elif k in (Qt.Key_Space, Qt.Key_Return) and sel and self.store.nodes[sel].attachments \
                 and not self.composer.edit.hasFocus():
             self.open_lightbox(sel, 0)
-        elif e.text().strip() and sel and not self.composer.edit.hasFocus():
+        elif sel and self.composer.edit.isVisible() and not self.composer.edit.hasFocus() and e.text().strip():
             self.composer.edit.setFocus()
             self.composer.edit.insertPlainText(e.text())
         else:
@@ -4566,13 +6187,28 @@ class CanvasOverlay(QWidget):
         elif self._flash_text:
             self.hint.setText(self._flash_text)
         elif self.picked:
-            self.hint.setText(f"已选 {len(self.picked)} 个  ·  L 整理  ·  0–4 改形态  ·  Esc 取消选择")
+            # 选中已由描边表示，不再报数；只留键位
+            self.hint.setText("L 整理  ·  0–4 形态  ·  Esc 取消")
         elif not self.store.nodes:
             s = self.settings
             keys = ((s.hotkey_capture, "截图提问"), (s.hotkey_record, "录屏提问"), (s.hotkey_gloss, "划线读屏"))
             self.hint.setText("  ·  ".join(f"{k} {name}" for k, name in keys if k))
         else:
             self.hint.setText("")
+        self._place_hint()
+
+    def _place_hint(self):
+        # 让提示在浅色网页和深色终端上都可读。无文字时连同底板一起收起。
+        text = self.hint.text()
+        if not text:
+            self.hint.hide()
+            return
+        fm = self.hint.fontMetrics()
+        natural = max(fm.horizontalAdvance(line) for line in text.split("\n")) + 32
+        w = min(natural, max(1, self.width() - 48))
+        h = max(fm.height(), self.hint.heightForWidth(w)) + 16
+        self.hint.setGeometry((self.width() - w) // 2, max(0, self.height() - 54 - h), w, h)
+        self.hint.show()
 
     def flash(self, text: str, ms: int = 4500):
         """底部提示里显示一句话（整理结果、会话拒绝发送的原因……），过几秒消失。"""
@@ -4587,6 +6223,8 @@ class CanvasOverlay(QWidget):
     def _on_theme(self, name):
         """主题切换：自绘的部分（节点、连线、背景）重新排版和重画；样式表由 theme.apply 统一重设。"""
         self.hint.setStyleSheet(theme.hint_css())
+        self._place_hint()
+        self.preview._rev += 1               # 合成器里预览是缓存的贴图：换主题要重画
         for it in self.items.values():
             it._doc_key = None
             it.relayout()
@@ -4624,53 +6262,105 @@ class CanvasOverlay(QWidget):
         return pm
 
     def sync(self):
+        self._session_sync.stop()
+        self._bind_composer()
+        self._edges_dirty = True
+        # 补历史时 Store 会移动已经在画布上的后续轮次。先结束旧位置的动画，再对齐现有卡片。
+        topology_changed = self.items.keys() != self.store.nodes.keys()
+        if topology_changed:
+            self.finish_moves()
+        changed = False
         for nid in list(self.items):
             if nid not in self.store.nodes:
                 it = self.items.pop(nid)
+                self.drop_preview(it)
+                it._cancel_math()
+                it._reset_prompt_doc()
+                it._end_text_drag()
                 self.scene.removeItem(it)
+                changed = True
         for nid, n in self.store.nodes.items():
             if nid not in self.items:
                 it = NodeItem(self, n)
                 self.items[nid] = it
                 self.scene.addItem(it)
+                changed = True
+            elif topology_changed:
+                self.items[nid].setPos(n.x, n.y)
+        if changed:
+            self._items_rev += 1
         self.refresh_modes()
         self._update_animation_timer()
         self._update_hint()          # 空画布的快捷键提示：有了第一个节点（包括终端里来的轮次）就收起
 
-    def refresh_modes(self):
-        for it in self.items.values():
-            it.set_mode(layout.resolve_mode(self.store, it.node, self.active_id))
-        self._make_room()
-        self.reposition_overlays()
-        self.view.bg_dirty()
+    def refresh_modes(self, *, reposition=True, look_only=False):
+        """重新确定每个节点的形态。look_only=True：这次只改了选中 / 当前路径，节点内容没变——
+        形态没变的节点只看外观键，不再重算排版键；否则（数据同步后）还要检查内容要不要重排。"""
+        children = self.store.child_index()
+        if self._children != children:
+            self._edges_dirty = True
+            look_only = False
+        self._children = children
+        active = {n.id for n in self.store.path_to(self.active_id) if n.parent is not None}
+        # 选中另一轮只会改变两条路径的差集。排版时收集尺寸、位置变化，最后统一刷新连线。
+        moved = self._layout_moves = active ^ self._active_path
+        self._active_path = active
+        try:
+            if look_only:
+                for nid, it in self.items.items():
+                    count = len(self._children.get(nid, ()))
+                    if nid == self._found_id and nid == self.selected_id and it.node.status != DRAFT:
+                        target = "open"
+                    elif it.is_head():
+                        target = "card"
+                    else:
+                        target = layout.resolve_mode(self.store, it.node, self.active_id, child_count=count)
+                    if target != it.mode:
+                        it.set_mode(target)          # 形态变了：重新排版并起过渡
+                        continue
+                    look = it._look_key()
+                    if look != it._last_look:
+                        it._last_look = look
+                        it._look_update()            # 只换高亮 / 底板，正文快照留着
+            else:
+                for nid, it in self.items.items():
+                    count = len(self._children.get(nid, ()))
+                    if nid == self._found_id and nid == self.selected_id and it.node.status != DRAFT:
+                        it.set_mode("open")
+                    else:
+                        it.set_mode(layout.resolve_mode(self.store, it.node, self.active_id, child_count=count))
+            self._make_room()
+        finally:
+            self._layout_moves = None
+        if reposition:
+            self.reposition_overlays()
+        self.view.bg_dirty(moved)
 
     def _make_room(self):
         """点开的节点把周围的节点挤开；缩回去以后它们回到原位（layout.make_room）。"""
         store = self.store
-        homes, displaced = {}, False
-        for nid, n in store.nodes.items():
-            h = n.meta.get("home")
-            if h:
-                homes[nid], displaced = (float(h[0]), float(h[1])), True
-            else:
-                homes[nid] = (n.x, n.y)
-        # 和静止形态不同的只可能是激活的节点（见 layout.resolve_mode），不用逐个算
         a = self.active_id
         movers = []
-        for nid in ([a] if a in store.nodes else []):
-            it = self.items.get(nid)
-            if it is not None and not it.is_head() and it.mode != layout.rest_mode(store, it.node):
-                movers.append(nid)
+        it = self.items.get(a) if a in store.nodes else None
+        if it is not None and not it.is_head() and it.mode != layout.rest_mode(store, it.node):
+            movers.append(a)
         movers += [nid for nid, it in self.items.items() if it.show_process and nid not in movers]   # 展开了过程
-        if not movers and not displaced:
+        displaced = any(n.meta.get("home") for n in store.nodes.values())
+        if not movers and not displaced:      # 没东西展开、也没人还挤着：位置不会变（以前也会整张算一遍）
             return
+        homes = {}
+        for nid, n in store.nodes.items():
+            h = n.meta.get("home")
+            homes[nid] = (float(h[0]), float(h[1])) if h else (n.x, n.y)
         pinned = {}
         if a in store.nodes:
             if a in movers:
                 movers.remove(a)
             movers.insert(0, a)
             pinned[a] = (store.nodes[a].x, store.nodes[a].y)     # 被点的节点就在原地展开，别人推不动它
-        new = layout.make_room(homes, self._size_of, movers, pinned, attached=layout.hangers(store, homes))
+        sizes = {nid: self._size_of(nid) for nid in homes}
+        new = layout.make_room(homes, sizes.__getitem__, movers, pinned,
+                               attached=layout.hangers(store, homes, self._children))
         changes = {}
         for nid, n in store.nodes.items():
             p = new.get(nid, homes[nid])
@@ -4685,25 +6375,43 @@ class CanvasOverlay(QWidget):
             self.request_save()
 
     def request_save(self):
-        self._save_timer.start()
+        if self._save_timer is not None:
+            self._save_timer.start()
+
+    def _save_canvas(self):
+        if self._save_task is not None:
+            self.request_save()
+            return
+        snapshot = self.store.prepare_save()
+
+        def done(_):
+            self._save_task = None
+
+        def failed(message):
+            self._save_task = None
+            self.flash(f"画布保存失败：{message}", 8000)
+
+        self._save_task = run_task(lambda _: self.store.write_snapshot(snapshot), done, failed)
 
     def on_item_moved(self, moved=None):
         self.view.bg_dirty(moved)
         self.reposition_overlays()
 
     def on_active_path(self, nid):
-        if not self.active_id:
-            return False
-        return any(n.id == nid for n in self.store.path_to(self.active_id)) and \
-            self.store.nodes[nid].parent is not None
+        return nid in self._active_path
 
     def _flush_dirty(self):
         if self._dirty:
+            t0 = time.perf_counter()
             for nid in list(self._dirty):
                 if nid in self.items:
                     self.items[nid].relayout()
             self._dirty.clear()
             self.reposition_overlays()
+            # 流式回答越长，每次整篇重排越贵（Markdown 解析 + 版面是 O(长度)）。按上次的耗时放宽刷新间隔，
+            # 让流式输出最多占界面线程约 1/6，拖动、滚动、动画始终有余量；短回答仍是 60ms 一刷。
+            cost = (time.perf_counter() - t0) * 1000
+            self._flush.setInterval(int(max(FLUSH_MS, min(FLUSH_MAX_MS, cost * 6))))
         self._update_animation_timer()
 
     def _mark_dirty(self, nid):
@@ -4712,35 +6420,117 @@ class CanvasOverlay(QWidget):
             self._flush.start()
 
     def _update_animation_timer(self):
-        active = self.isVisible() and any(it.node.status in (PENDING, STREAMING) and not it.node.answer
-                                          for it in self.items.values())
-        if active and not self._anim.isActive():
-            self._anim.start()
-        elif not active:
+        self._waiting = [it for it in self.items.values()
+                         if it.node.status in (PENDING, STREAMING) and not it.node.answer]
+        if not self._waiting or not self.isVisible():
             self._anim.stop()
+        elif not self._anim.isActive():
+            self._resume_animation()
+
+    def _visible_waiting(self):
+        # 只有展开的回答区有动画。离开视口就停表，再次进入时由 paintEvent 唤醒。
+        if not self.isVisible() or self._fading_out:
+            return
+        scene_rect = self.view.mapToScene(self.view.viewport().rect()).boundingRect()
+        for it in self._waiting:
+            if (it.split and it.isVisible() and it.node.status in (PENDING, STREAMING)
+                    and not it.node.answer and scene_rect.intersects(it.mapRectToScene(it.answer_rect()))):
+                yield it
+
+    def _resume_animation(self):
+        if any(self._visible_waiting()):
+            self._anim.start()
 
     def _animate(self):
-        if not self.isVisible():
+        active = False
+        for it in self._visible_waiting():
+            active = True
+            it.update(it.answer_rect())
+        if not active:
             self._anim.stop()
-            return
-        for nid, it in self.items.items():
-            if it.node.status in (PENDING, STREAMING) and not it.node.answer:
-                it.update()
-        self._update_animation_timer()
 
     # ------------------------------------------------------------ 选择与输入框
+    def _remember_caret(self):
+        if self._input_meta and self._input_meta.get("compose"):
+            cursor = self.composer.edit.textCursor()
+            caret = [cursor.anchor(), cursor.position()]
+            if self._input_meta.get("caret") != caret:
+                self._input_meta["caret"] = caret
+                self.request_save()
+
+    def _remember_input(self):
+        """记住还没发送的文字，和节点的正式内容分开，避免把它带进下一轮上下文。"""
+        if self._input_meta is None:
+            return
+        text = self.composer.edit.toPlainText()
+        n = self.store.nodes.get(self.selected_id)
+        queued = self.store.is_queued(n) and n.meta is self._input_meta
+        was_editing = "compose" in self._input_meta
+        original = n.prompt if queued else ""
+        if text != original:
+            self._input_meta["compose"] = text
+        else:
+            self._input_meta.pop("compose", None)
+        if self._input_meta.get("compose"):
+            self._remember_caret()
+        else:
+            self._input_meta.pop("caret", None)
+        if queued and was_editing != ("compose" in n.meta):
+            if n.id in self.items:
+                self.items[n.id].relayout()
+            self.reposition_overlays()
+        self.request_save()
+
+    def _bind_composer(self):
+        # 普通问答按分支保存。会话里任何位置都接到同一个链尾，只有改排队消息时单独保存。
+        n = self.store.nodes.get(self.selected_id)
+        if n and n.session_id and not self.store.is_queued(n):
+            ses = self.store.sessions.get(n.session_id)
+            if ses:
+                n = self.store.nodes.get(ses.root)
+        meta = n.meta if n else None
+        if meta is self._input_meta:
+            return
+        edit = self.composer.edit
+        if self.composer.composing:
+            QGuiApplication.inputMethod().commit()
+        self._remember_caret()
+        self._input_meta = None
+        original = n.prompt if self.store.is_queued(n) else ""
+        text = meta.get("compose", original) if meta is not None else ""
+        if not isinstance(text, str):
+            text = original
+        if text or not edit.document().isEmpty() or edit.document().isUndoAvailable() or edit.document().isRedoAvailable():
+            edit.setPlainText(text)
+        if text:
+            cursor = edit.textCursor()
+            end = edit.document().characterCount() - 1
+            caret = meta.get("caret")
+            if not (isinstance(caret, (list, tuple)) and len(caret) == 2
+                    and all(isinstance(i, int) and 0 <= i <= end for i in caret)):
+                caret = (end, end)
+            cursor.setPosition(caret[0])
+            cursor.setPosition(caret[1], QTextCursor.KeepAnchor)
+            edit.setTextCursor(cursor)
+        self._input_meta = meta
+
     def select(self, nid, frame=True):
         """frame=True（程序选中：放下截图、分叉、去画布……）时，把节点和输入框一起摆进视图；
         鼠标点选时 frame=False，视图不动。"""
         prev = self.selected_id
         self.selected_id = nid
+        self._bind_composer()
+        if self._found_id != nid:
+            self._found_id = None
         if prev and prev != nid:
+            if prev in self.items:
+                self.items[prev].clear_text_selection()
             self._drop_empty_draft(prev)
         if nid and self.store.nodes.get(nid) and self.store.nodes[nid].status != DRAFT:
             self.active_id = nid
         elif nid:
             self.active_id = nid
-        self.refresh_modes()
+        self.refresh_modes(reposition=False, look_only=True)
         if nid:
             self._cfloat = None
             self.composer.show()
@@ -4754,19 +6544,20 @@ class CanvasOverlay(QWidget):
     def _drop_empty_draft(self, nid=None):
         nid = nid or self.selected_id
         n = self.store.nodes.get(nid) if nid else None
-        if n and n.status == DRAFT and not n.attachments and not n.prompt:
+        if n and n.status == DRAFT and not n.attachments and not n.prompt and not n.meta.get("compose"):
             self.store.delete_subtree(nid)
             if self.active_id == nid:
                 self.active_id = n.parent
             self.sync()
 
     def reposition_overlays(self):
-        if not self.composer_shown() or not self.selected_id or self.selected_id not in self.items:
+        self._float_toolbar()
+        if self._layout_moves is not None or not self.composer_shown() or self.selected_id not in self.items:
             return
         it = self.items[self.selected_id]
-        if self._cfloat is not None or (self.view.gpu and self._moving()):
+        if self._cfloat is not None or self._moving():
             # 移动中：输入框是贴图，内容不会变——只算位置，不重排（fit / set_context 每次都要重新排版整个输入框）
-            if self._float_composer(QPoint(*self._composer_pos(it))):
+            if self._float_composer(QPoint(*self._composer_pos(it, moving=True))):
                 return
         n = it.node
         has_vid = any(self.store.captures.get(a.capture_id) is not None
@@ -4777,7 +6568,7 @@ class CanvasOverlay(QWidget):
             from .sessions import state_message
             tail = self.store.session_tail(ses.id)
             busy = self.sessions is not None and self.sessions.busy(ses.id)
-            after = f"「{_plain(tail.prompt)[:12] or '会话开头'}」后"
+            after = f"「{preview_text(tail.prompt)[:12] or '会话开头'}」后"
             where = "接在末尾" if tail is n else f"接在末尾{after}"
             st = "上一轮还在等回答" if busy else state_message(ses.state)
             err = n.meta.get("error") if n.status == DRAFT else ""
@@ -4785,37 +6576,42 @@ class CanvasOverlay(QWidget):
             parts = [ses.provider_label, ses.session]
             if tail is not n:
                 parts.append(f"接在{after}")
-            if busy:
-                parts.append("等回答中")
-            elif ses.state not in ("idle", "checking"):
-                parts.append(state_message(ses.state))     # 空闲（可以发送）是常态、核对一闪而过：都不用说
+            if not busy and ses.state not in ("idle", "checking", "busy"):
+                # 空闲是常态、核对一闪而过、运行中由节点角标和「插话 / 排队」按钮表达：都不用说
+                parts.append(state_message(ses.state))
             if err:
                 parts.append(f"未发送：{err}")
             txt = " · ".join(parts)
             kind = "session"
         elif n.status == DRAFT:
             k = len(n.attachments)
-            txt = f"草稿 · {k} 张图" if k else "新问题"
-            tip = txt + (" · 在图上拖动 = 圈画" if k else "") + (" · 时间条上移动 = 换帧" if has_vid else "")
+            # 笔形图标已经说明"这是草稿"：只写图的张数；没图时不写字
+            txt = f"{k} 张图" if k > 1 else ""
+            tip = (f"草稿 · {k} 张图" if k else "新问题") + (" · 在图上拖动 = 圈画" if k else "") \
+                + (" · 时间条上移动 = 换帧" if has_vid else "")
             kind = "draft"
         elif n.origin == "fork":
             src = n.meta.get("provider", "")
-            src = {"claude": "Claude Code", "codex": "Codex"}.get(src, src or "Agent")
-            how = "顺便问" if n.meta.get("mode", "btw") == "btw" and n.meta.get("provider") == "claude" else "一次性分叉"
-            txt = f"{src} · {how}" + (" · 回答中…" if n.status == PENDING else "")
+            src = {"claude": "Claude", "codex": "Codex"}.get(src, src or "Agent")
+            how = "顺便问" if n.meta.get("mode", "btw") == "btw" and n.meta.get("provider") == "claude" else "分叉"
+            txt = f"{src} · {how}"
             tip = f"{src} · {how} · 只有这一个回答，不能接着问"
             kind = "leaf"
         else:
-            q = _plain(n.prompt)[:18] or "这张图"
-            txt = f"分叉自「{q}」"
-            tip = txt + " · 回车提问会成为新分支"
+            q = preview_text(n.prompt)[:24] or "这张图"
+            txt = q                                    # 分叉图标已经说明"从这里分叉"
+            tip = f"分叉自「{q}」 · 回车提问会成为新分支"
             kind = "branch"
         can_undo = n.status == DRAFT and any(a.strokes for a in n.attachments)
-        running, why_not = False, ""
+        running, waiting, why_not = False, False, ""
         if kind == "session" and self.sessions is not None:
             running = self.sessions.running_node(n.session_id) is not None
+            waiting = busy or self.store.is_queued(tail) or bool(ses.queue_paused)
             why_not = self.sessions.steer_block(n.session_id) if running else ""
-        self.composer.set_running(running, why_not, queued=self.store.is_queued(n))
+            if self.store.is_queued(n):
+                txt = f"{ses.session} · 编辑排队"
+                tip = "回车保存。修改期间，这一条和后面的消息都会等待。"
+        self.composer.set_running(running, why_not, queued=self.store.is_queued(n), waiting=waiting)
         sid = n.meta.get("fork_of") if kind == "leaf" else ""
         self.composer.set_leaf(kind == "leaf", n.status == PENDING, bool(sid and sid in self.store.sessions))
         self.composer.fit(self.width() - 32)
@@ -4848,31 +6644,47 @@ class CanvasOverlay(QWidget):
         self.view.viewport().update()
 
     def _moving(self) -> bool:
-        return self.view.navigating() or self.view.item_drag
+        # 节点滑到新位置（整理 / 撤销）时选中节点也会跟着走：和拖动、平移一样，输入框和工具条用贴图跟手，
+        # 不每帧挪真的软件小部件（Windows 上每次都会重新上传整层软件层）。
+        return self.view.navigating() or self.view.item_drag or self._move_anim is not None
 
     def _float_composer(self, pos: QPoint) -> bool:
         if self.composer.composing:              # 输入法正在组字：候选窗要跟着真的光标，不换贴图
             if self._cfloat is not None:
                 self._unfloat_now()
             return False
+        refreshed = False
         if self._cfloat is None:
-            if not (self.view.gpu and self.composer.isVisible() and self._moving()):
+            # 软件视口同样受益（v0.9）：叠在视口上的输入框会随视口每帧重画，换成贴图后每帧只是一次贴图
+            if not (self.composer.isVisible() and self._moving()):
                 return False
             fw = QApplication.focusWidget()
-            self._cfloat = {"pm": self.composer.grab(), "focus": fw is not None and self.composer.isAncestorOf(fw)}
+            self._cfloat = {"pm": _grab_clear(self.composer), "focus": fw is not None and self.composer.isAncestorOf(fw)}
             self.composer.move(self.PARK)
         elif self.composer.isVisible() and not self._composer_parked():   # 别处又把它摆回来了：重新拍
-            self._cfloat["pm"] = self.composer.grab()
+            self._cfloat["pm"] = _grab_clear(self.composer)
             self.composer.move(self.PARK)
-        self._cfloat["pos"] = pos
-        self.view.viewport().update()
+            refreshed = True
+        f = self._cfloat
+        old = f.get("pos")
+        xf = self.view.viewportTransform()
+        old_xf = f.get("xf")
+        f["pos"], f["xf"] = pos, xf
+        vp = self.view.viewport()
+        if old is not None and old != pos and not refreshed and old_xf == xf:
+            # 贴图只是挪了位置（视图没缩放/平移）：只重画旧、新两块，不把整屏（4K）标脏
+            sz = f["pm"].deviceIndependentSize().toSize()
+            vp.update(QRect(self.view.mapFrom(self, old), sz).adjusted(-1, -1, 1, 1))
+            vp.update(QRect(self.view.mapFrom(self, pos), sz).adjusted(-1, -1, 1, 1))
+        elif old is None or refreshed or old_xf != xf:
+            vp.update()
         self._float_timer.start()
         return True
 
     def _refloat(self):
         """贴图代替期间输入框里的字 / 光标变了（缩放中接着打字）：重拍贴图，屏幕上马上看到新打的字。"""
         if self._cfloat is not None and self.composer.isVisible():
-            self._cfloat["pm"] = self.composer.grab()
+            self._cfloat["pm"] = _grab_clear(self.composer)
             self.view.viewport().update()
 
     def _unfloat_now(self):
@@ -4907,14 +6719,51 @@ class CanvasOverlay(QWidget):
             self.composer.edit.setFocus()
         self.view.viewport().update()
 
+    # ---- 软件视口下，工具条在视图移动期间也换成贴图（v0.9）。叠在视口上的小部件会随视口每帧重画：
+    #      现场内屏平移时工具条十几个按钮每帧约 3ms。贴图画进视口只是一次贴图；真的工具条停在视口外，停稳后挪回来。
+    #      GPU 视口不需要：那里的小部件是单独合成的，视口重画不会连带重画它们。
+    def _float_toolbar(self):
+        if self._tfloat is not None:
+            self._tfloat_timer.start()
+            return
+        if self.view.gpu or not self.toolbar.isVisible() or not self._moving() or self.tidy_menu.isVisible():
+            return
+        fw = QApplication.focusWidget()
+        if fw is not None and self.toolbar.isAncestorOf(fw):      # 正用键盘在工具条上走：保持真的按钮
+            return
+        if any(b.isDown() for b in self.toolbar.findChildren(QToolButton)):
+            return
+        self._tfloat = {"pm": _grab_clear(self.toolbar), "pos": self.toolbar.pos()}
+        self.toolbar.move(self.PARK)
+        self._tfloat_timer.start()
+
+    def _settle_toolbar(self):
+        if self._tfloat is None:
+            return
+        if self._moving():
+            self._tfloat_timer.start()
+            return
+        self._unfloat_toolbar()
+
+    def _unfloat_toolbar(self):
+        f, self._tfloat = self._tfloat, None
+        self._tfloat_timer.stop()
+        if f is None:
+            return
+        self.toolbar.move(f["pos"])
+        self.view.viewport().update(QRect(self.view.mapFrom(self, f["pos"]), f["pm"].deviceIndependentSize().toSize()))
+
     def paint_floating(self, p: QPainter):
-        """View 画完之后调用：把输入框的贴图画在它该在的位置（视口坐标）。"""
+        """View 画完之后调用：把工具条、输入框的贴图画在它们该在的位置（视口坐标）。"""
+        t = self._tfloat
+        if t is not None:
+            p.drawPixmap(self.view.mapFrom(self, t["pos"]), t["pm"])
         f = self._cfloat
         if f is None or "pos" not in f:
             return
         p.drawPixmap(self.view.mapFrom(self, f["pos"]), f["pm"])
 
-    def _composer_pos(self, it):
+    def _composer_pos(self, it, moving=False):
         """输入框放在节点旁边，且**不盖住**节点：下方 → 右侧 → 上方 → 底部停靠。"""
         cw, ch = self.composer.width(), self.composer.height()
         W, H = self.width(), self.height()
@@ -4929,22 +6778,31 @@ class CanvasOverlay(QWidget):
         cands = [(clamp_x(node.left() + 4), int(node.bottom() + 8)),
                  (int(node.right() + 12), int(max(top_min, node.top()))),
                  (clamp_x(node.left() + 4), int(node.top() - ch - 8))]
-        others = []
-        for o in self.items.values():
-            if o is not it and o.isVisible():
-                orr = o.sceneBoundingRect()
-                others.append(QRectF(self.view.mapFromScene(orr.topLeft()), self.view.mapFromScene(orr.bottomRight())))
-
-        def ok(box, strict):
-            return (box.top() >= top_min and box.bottom() <= H - 8 and box.right() <= W - 8
-                    and not box.intersects(node) and not box.intersects(tb)
-                    and not (strict and any(box.intersects(r) for r in others)))
-
-        for strict in (True, False):   # 先找不挡任何节点的位置；找不到再只保证不挡当前节点
-            for x, y in cands:
-                if ok(QRectF(x, y, cw, ch), strict):
-                    return x, y
-        return (W - cw) // 2, H - ch - 16
+        # 手势过程中沿用原来的方位，避免贴图在邻居间来回跳。
+        # 停稳后 _settle_composer 再按周围卡片的位置选一次。
+        order = [0, 1, 2]
+        if moving:
+            order.remove(self._composer_side)
+            order.insert(0, self._composer_side)
+        fallback = None
+        for side in order:
+            x, y = cands[side]
+            box = QRectF(x, y, cw, ch)
+            if box.left() < 8 or box.top() < top_min or box.bottom() > H - 8 or box.right() > W - 8:
+                continue
+            if box.intersects(node) or box.intersects(tb):
+                continue
+            if moving:
+                return x, y
+            if fallback is None:
+                fallback = (x, y)
+                self._composer_side = side
+            # 借用场景的空间索引，避免每一帧把所有节点的坐标换算到屏幕。
+            nearby = self.view.items(box.toAlignedRect(), Qt.IntersectsItemBoundingRect)
+            if not any(isinstance(o, NodeItem) and o is not it for o in nearby):
+                self._composer_side = side
+                return x, y
+        return fallback or ((W - cw) // 2, H - ch - 16)
 
     # ------------------------------------------------------------ 多选
     def toggle_pick(self, nid):
@@ -4979,74 +6837,153 @@ class CanvasOverlay(QWidget):
             return
         it.start_morph(old)
 
+    SNAP_KEEP_PIXELS = 24_000_000      # 复用正文快照的内存上限（设备像素 × 4 字节 ≈ 96 MB）
+
+    def _keep_snapshot(self, it, tiles):
+        """记住刚用过的正文快照，下次只换高亮时直接复用；太多时先放掉最久没用的。"""
+        keep = getattr(self, "_snap_keep", None)
+        if keep is None:
+            from collections import OrderedDict
+            keep = self._snap_keep = OrderedDict()
+            self._snap_px = 0
+        px = tiles.width * tiles.height
+        if px > self.SNAP_KEEP_PIXELS // 2:          # 单张就占一半预算（4K 下的超长卡片）：用完就放
+            return
+        nid = it.node.id
+        old = keep.pop(nid, None)
+        if old is not None:
+            self._snap_px -= old[0]
+        if len(keep) > 64:
+            for k in [k for k, (_, v) in keep.items() if self.items.get(k) is not v]:
+                self._snap_px -= keep.pop(k)[0]
+        keep[nid] = (px, it)
+        self._snap_px += px
+        while self._snap_px > self.SNAP_KEEP_PIXELS and len(keep) > 1:
+            _, (p, victim) = keep.popitem(last=False)
+            self._snap_px -= p
+            if self.items.get(victim.node.id) is victim and victim._morph_snap is not None:
+                victim._morph_snap = None
+                victim._snap_look = False            # 下次重画回到整张画（设备缓存里已有当前帧）
+
     def repaint_items(self):
-        """画布状态变了（选中、多选、拿着图……）：所有节点的缓存图作废重画。scene.update() 不会作废缓存。"""
+        """画布状态变了（选中、多选、拿着图……）：只用重画底板和动态部件，正文快照还能用。"""
         for it in self.items.values():
-            it.update()
+            it._look_update()
         self.view.bg_dirty()                     # 当前路径的高亮可能变了
 
     def sync_edges(self, moved=None):
         """按现在的节点位置 / 形态 / 当前路径重算每条连线；没变的不动（缓存图留着），变了的重画，多的删、少的补。"""
+        self.view.invalidate_pan()
         self._edges_dirty = False
-        active = set()
-        if self.active_id and self.active_id in self.store.nodes:
-            active = {n.id for n in self.store.path_to(self.active_id) if n.parent is not None}
+        self.scene._zoom_edges = None
+        self.scene._zoom_nodes = None
+        self.scene._zoom_hot = None
+        active = self._active_path
         link, acc = QColor(theme.LINK), theme.color("accent", 150)
         seen = set()
-        candidates = self.items.items()
+        items = self.items
+        edges = self.edges
+        pens = getattr(self, "_edge_pens", None)
+        if pens is None:
+            pens = self._edge_pens = {}
+        # None 表示整屏更新。软件视口的连线是背景，Qt 不会自动标记它们的旧位置。
+        damage = [] if moved is not None and not self.view.gpu else None
         if moved is not None:
-            moved = set(moved)
-            candidates = ((nid, it) for nid, it in candidates if nid in moved or it.node.parent in moved)
+            affected = set()
+            kids = self._children
+            for nid in moved:
+                affected.add(nid)
+                affected.update(kids.get(nid, ()))
+            candidates = ((nid, items[nid]) for nid in affected if nid in items)
+        else:
+            candidates = items.items()
+        cache = {}                  # 一次同步里父子都会用到：范围和挂点各算一次
         for nid, it in candidates:
-            par = self.items.get(it.node.parent) if it.node.parent else None
+            par = items.get(it.node.parent) if it.node.parent else None
             if par is None:
                 continue
             seen.add(nid)
-            ar, br_ = par.sceneBoundingRect(), it.sceneBoundingRect()
-            a, b = par.hub(), it.hub()
+            pid = par.node.id
+            pr = cache.get(pid)
+            if pr is None:
+                pr = cache[pid] = (par.sceneBoundingRect(), par.hub())
+            ar, a = pr
+            cr = cache.get(nid)
+            if cr is None:
+                cr = cache[nid] = (it.sceneBoundingRect(), it.hub())
+            br_, b = cr
             on = nid in active
             sess, fork = bool(it.node.session_id), it.node.origin == "fork"
             col = acc if on else link
-            key = (a.x(), a.y(), b.x(), b.y(), ar.getRect(), br_.getRect(), on, sess, fork, col.rgba())
-            e = self.edges.get(nid)
+            key = (a.x(), a.y(), b.x(), b.y(), ar.top(), br_.top(), br_.left(), on, sess, fork, col.rgba())
+            e = edges.get(nid)
             if e is None:
-                e = self.edges[nid] = EdgeItem()
+                e = edges[nid] = EdgeItem()
                 if self.view._zooming_cache:
                     e.setCacheMode(QGraphicsItem.NoCache)
-                e.setVisible(self.view.gpu)      # 软件视口：连线在 Scene.drawBackground 里一遍画完
+                e.setVisible(self.view.gpu and not self.view._zooming_cache)
                 self.scene.addItem(e)
             if e.key == key:
                 continue
-            pen = QPen(col, 1.8 if on else 1.2)
-            pen.setCapStyle(Qt.RoundCap)
-            pen.setJoinStyle(Qt.RoundJoin)
-            if sess:                            # 会话链：略粗，表示"只能一条链"
-                pen.setWidthF(pen.widthF() + 0.5)
-            elif fork:                          # 一次性分叉：短虚线，表示"分出去就结束了"
-                pen.setDashPattern([3.0, 3.0])
-            e.set_edge(key, edge_path(a, ar, b, br_), pen)
-            if e.hot_until and not self._edge_cool.isActive():
-                self._edge_cool.start()
+            pk = (on, sess, fork, col.rgba())
+            pen = pens.get(pk)
+            if pen is None:
+                pen = QPen(col, 1.8 if on else 1.2)
+                pen.setCapStyle(Qt.RoundCap)
+                pen.setJoinStyle(Qt.RoundJoin)
+                if sess:                            # 会话链：略粗，表示"只能一条链"
+                    pen.setWidthF(pen.widthF() + 0.5)
+                elif fork:                          # 一次性分叉：短虚线，表示"分出去就结束了"
+                    pen.setDashPattern([3.0, 3.0])
+                pens[pk] = pen
+            old = e._br
+            start, segs = edge_segments(a, ar, b, br_)
+            e.set_edge(key, edge_path_from(start, segs), pen, start=start, segs=segs)
+            self._edge_rev += 1
+            if damage is not None:
+                damage.append(old.united(e._br))
+            if e.hot_until:
+                if self.view.gpu and not self.view._zooming_cache:
+                    e.hide()                    # 热连线在背景里合并画：省掉每帧逐个 Python paint()
+                    self._hot_edges.add(nid)
+                    self.scene._zoom_hot = None
+                if not self._edge_cool.isActive():
+                    self._edge_cool.start()
         if moved is None:
-            for nid in self.edges.keys() - seen:
-                self.scene.removeItem(self.edges.pop(nid))
+            stale = self.edges.keys() - seen
+            if stale:
+                for nid in stale:
+                    self.scene.removeItem(self.edges.pop(nid))
+                    self._hot_edges.discard(nid)
+                    self.scene._zoom_hot = None
+                self._edge_rev += 1
+        return damage
 
     def _cool_edges(self):
         """静止下来的连线换回缓存（缩放过程中不动，缩放结束时统一换回）。"""
         now, hot = time.perf_counter(), False
-        for e in self.edges.values():
+        zooming = self.view._zooming_cache
+        for nid, e in self.edges.items():
             if not e.hot_until:
                 continue
             if now < e.hot_until:
                 hot = True
                 continue
             e.hot_until = 0.0
-            if not self.view._zooming_cache:
+            if nid in self._hot_edges:
+                self._hot_edges.discard(nid)
+                self.scene._zoom_hot = None
+                if not zooming:
+                    e.show()
+                    e.setCacheMode(QGraphicsItem.DeviceCoordinateCache)
+            elif not zooming:
                 e.setCacheMode(QGraphicsItem.DeviceCoordinateCache)
         if hot:
             self._edge_cool.start()
 
     def _set_mode_many(self, ids, mode):
+        if self._found_id in ids:
+            self._found_id = None
         for nid in list(ids):
             n = self.store.nodes.get(nid)
             if n is not None and n.origin != "session":
@@ -5057,21 +6994,29 @@ class CanvasOverlay(QWidget):
         self.request_save()
 
     # ------------------------------------------------------------ 悬停预览
-    def want_preview(self, it):
+    def want_preview(self, it, formula_pos=None):
+        if self._preview_for is it and self._formula_pos == formula_pos:
+            return
+        self.drop_preview(None)
         self._preview_for = it
+        self._formula_pos = formula_pos
         self._preview_timer.start()
 
     def drop_preview(self, it):
         if it is None or self._preview_for is it:
             self._preview_for = None
+            self._formula_pos = None
             self._preview_timer.stop()
             self.preview.hide()
 
     def _show_preview(self):
         it = self._preview_for
-        if it is None or it.node.id not in self.items or it.mode not in ("dot", "prompt") or self.carry is not None:
+        if it is None or it.node.id not in self.items or self.carry is not None:
             return
-        self.preview.show_for(it)
+        if self._formula_pos is not None and it.split and self._formula_pos in it._answer_doc._sdd_wide_formulas:
+            self.preview.show_formula(it, self._formula_pos)
+        elif it.mode in ("dot", "prompt"):
+            self.preview.show_for(it)
 
     def node_action(self, nid, key):
         """节点上的悬停动作 / 快捷键 / 输入框按钮共用的入口。"""
@@ -5121,6 +7066,10 @@ class CanvasOverlay(QWidget):
         n = self.store.nodes.get(nid) if nid else None
         if n is None:
             return
+        if n.session_id and self.store.is_queued(n):
+            # 「保存」只更新这一条，即使新内容以 /btw 开头，也不能在编辑时另发问题。
+            self.send_to_session(n, text)
+            return
         btw = BTW_RE.match(text)
         if btw is not None:
             self.btw_from_composer(n, (btw.group(1) or "").strip())
@@ -5140,9 +7089,10 @@ class CanvasOverlay(QWidget):
             if not text:
                 return
             target = self.store.add_node(n.id, text)
-            self.sync()
         self.composer.edit.clear()
         self.ask(target)
+        if target is not n:
+            self.view.glide(lambda: self._frame_selected(target.id))
 
     def ask(self, n):
         old = self._tasks.pop(n.id, None)
@@ -5165,8 +7115,12 @@ class CanvasOverlay(QWidget):
             # 在后台线程里抽帧/渲染圈画，长录屏也不卡界面
             turns = []
             for role, text, atts in ctx:
+                if cancel():
+                    return
                 imgs = [im for a in atts for im in attachment_images(store, a, max_vf)]
                 turns.append((role, text, imgs))
+            if cancel():
+                return
             self.last_turns = turns
             return client.stream(SYSTEM_CHAT, turns, progress, cancel=cancel)
 
@@ -5178,6 +7132,7 @@ class CanvasOverlay(QWidget):
                 self._mark_dirty(nid)
 
         def on_done(_):
+            self._tasks.pop(nid, None)
             node = self.store.nodes.get(nid)
             if node:
                 node.status = DONE
@@ -5186,6 +7141,7 @@ class CanvasOverlay(QWidget):
                 self.request_save()
 
         def on_fail(msg):
+            self._tasks.pop(nid, None)
             node = self.store.nodes.get(nid)
             if node:
                 node.status = ERROR
@@ -5290,6 +7246,10 @@ class CanvasOverlay(QWidget):
             self.select(tgt.node.id)
         else:
             n = self.store.add_node(tgt.node.id, "", [cid], DRAFT)
+            if self.selected_id == tgt.node.id and tgt.node.meta.get("compose"):
+                # 已经写了一半追问，又把图放到这个分支上：文字跟着图进入新草稿。
+                n.meta["compose"] = tgt.node.meta.pop("compose")
+                tgt.node.meta.pop("caret", None)
             self.sync()
             self.select(n.id)
         self.request_save()
@@ -5356,10 +7316,10 @@ class CanvasOverlay(QWidget):
             return x, min(max(y, y_min), y_max), True
         # 真放不下（超大节点）：只保证节点顶部（标题与悬停动作）在工具条下方可见，其余交给平移/滚动/缩放
         top = top_limit(x, nw) + 1
-        y = n.top()
-        if center or y < top or y > H - m - ch - gap - 80:
-            y = top
-        return x, y, False
+        # 超高截图应尽可能露出正文；输入框的字体高度不应改变标题的落点。
+        if center or nh > H - m - top:
+            return x, top, False
+        return x, min(max(top, n.top()), H - m - nh), False
 
     def _frame_selected(self, nid, center=False):
         """把选中节点和它的输入框摆进视图（放下截图 / 程序选中 / center_on 时调用；打字、流式回答、平移时不调用）。
@@ -5406,8 +7366,40 @@ class CanvasOverlay(QWidget):
         self.view.glide(go)
         self.reposition_overlays()
 
+    def open_find(self):
+        if self.lightbox.isVisible() or self.carry is not None:
+            return
+        if self.finder.isVisible() and self.b_find.hasFocus():
+            self.finder.dismiss()
+            return
+        self.drop_preview(None)
+        it = self.items.get(self.selected_id)
+        text = it.selected_text().strip() if it is not None else ""
+        self.finder.open(text if len(text) <= 120 and "\n" not in text else "")
+
+    def _visit_result(self, nid, query):
+        if nid not in self.items:
+            return
+        self.b_hist.setChecked(False)
+        self.clear_picks()
+        self._found_id = nid
+        self.select(nid, frame=False)
+        it = self.items[nid]
+        if query and it.split:
+            it.highlight_match(query)
+
+        def frame():
+            if self.view.transform().m11() < 1.0:
+                self.view.resetTransform()
+            self._frame_selected(nid, center=True)
+
+        self.view.glide(frame)
+        self.reposition_overlays()
+
     def toggle_history(self, on):
         if on:
+            if self.finder.isVisible():
+                self.finder.dismiss()
             self.history.refresh(self.store, self.pixmap)
             self.history.show()
             self.history.raise_()
@@ -5431,21 +7423,22 @@ class CanvasOverlay(QWidget):
         m.setObjectName("sdd-picked-menu")
         m.setStyleSheet(theme.MENU_CSS)
         acts = {}
-        k = len(self.picked)
-        acts[m.addAction(icon("tidy"), f"整理选中的 {k} 个节点\tL")] = lambda: self.tidy("selection")
+        m.setToolTipsVisible(True)
+        acts[m.addAction(icon("tidy"), "整理选中\tL")] = lambda: self.tidy("selection")
         sub = m.addMenu(icon("card"), "显示为")
         sub.setStyleSheet(theme.MENU_CSS)
         for mode, label, ic, key in MODE_CHOICES:
             acts[sub.addAction(icon(ic), f"{label}\t{key}")] = (lambda mode=mode: self._set_mode_many(self.picked, mode))
-        a = m.addAction("锁定形态（整理时不变）")
+        a = m.addAction(icon("lock"), "锁定形态")
         a.setObjectName("sdd-lock-forms")
+        a.setToolTip("整理并重设形态时保持现在的形态和尺寸，位置照样整理")
         acts[a] = lambda: self.lock_forms(self.picked, True)
         if any(layout.is_locked(self.store.nodes[i]) for i in self.picked if i in self.store.nodes):
-            a = m.addAction("解除形态锁定")
+            a = m.addAction(icon("unlock"), "解除锁定")
             a.setObjectName("sdd-unlock-forms")
             acts[a] = lambda: self.lock_forms(self.picked, False)
         m.addSeparator()
-        acts[m.addAction("取消选择\tEsc")] = self.clear_picks
+        acts[m.addAction(icon("close"), "取消选择\tEsc")] = self.clear_picks
         a = self.exec_menu(m, screen_pos)
         if a in acts:
             acts[a]()
@@ -5456,6 +7449,10 @@ class CanvasOverlay(QWidget):
         m.setStyleSheet(theme.MENU_CSS)
         m.setToolTipsVisible(True)           # 菜单项只写动作，补充说明悬停可见
         acts = {}
+        selected = item.selected_text()
+        if selected:
+            acts[m.addAction(icon("copy"), "复制所选文字\tCtrl+C")] = lambda: QApplication.clipboard().setText(selected)
+            m.addSeparator()
         if n.session_id:
             self._session_menu_items(m, acts, n)
             if n.origin == "session":
@@ -5476,7 +7473,7 @@ class CanvasOverlay(QWidget):
             acts[a] = (lambda k=k: self._set_mode(n, k))
         if self.lockable(n):
             locked = layout.is_locked(n)
-            a = m.addAction("解除形态锁定" if locked else "锁定形态（整理时不变）")
+            a = m.addAction(icon("unlock" if locked else "lock"), "解除锁定" if locked else "锁定形态")
             a.setObjectName("sdd-lock-form")
             a.setToolTip("整理并重设形态时保持现在的形态和尺寸，位置照样整理")
             acts[a] = (lambda on=not locked: self.lock_forms([n.id], on))
@@ -5502,7 +7499,7 @@ class CanvasOverlay(QWidget):
         if n.session_id:
             label = "从画布移除这一轮" + ("及之后的轮次" if kids else "") + "\tDelete"
         else:
-            label = "删除" + (f"（含 {kids} 个分叉）" if kids else "") + "\tDelete"
+            label = ("删除整支" if kids else "删除") + "\tDelete"     # 连带分叉：一个词说清，不报数
         a = m.addAction(icon("trash", theme.DANGER), label)
         if n.session_id:
             a.setToolTip("终端里的对话记录不变")
@@ -5517,6 +7514,8 @@ class CanvasOverlay(QWidget):
         return m.exec(pos)
 
     def _set_mode(self, n, k):
+        if self._found_id == n.id:
+            self._found_id = None
         n.mode = k
         if k == "auto":
             n.meta.pop("form_locked", None)         # 回到自动 = 解除锁定
@@ -5578,16 +7577,24 @@ class CanvasOverlay(QWidget):
                 keep = self.store.queue_of(ses.id)
                 for q in keep:
                     self.store.nodes.pop(q.id, None)
+        kids = self.store.child_index()
+        seen = set()
         while stack:  # 删除分支前先停掉其中正在进行的回答
             cur = stack.pop()
+            if cur in seen:
+                continue
+            seen.add(cur)
             self.stop_answer(cur)
             if self.sessions is not None:
                 self.sessions.stop_fork(cur)
             cn = self.store.nodes.get(cur)
-            if ses is not None and cn is not None and cn.meta.get("key"):
-                # 被删掉的轮次以后同步时不再接回来（终端记录里它们还在）
-                ses.skip_keys = sorted(set(ses.skip_keys) | {cn.meta["key"]})
-            stack += [c.id for c in self.store.children(cur)]
+            if ses is not None and cn is not None and cn.session_id == ses.id:
+                tid, ti = cn.meta.get("tid"), cn.meta.get("tindex")
+                if tid and isinstance(ti, int) and ti >= 0:
+                    ses.skipped_turns.setdefault(tid, []).append(ti)
+                elif cn.meta.get("key") and cn.meta["key"] not in ses.skip_keys:
+                    ses.skip_keys.append(cn.meta["key"])
+            stack.extend(kids.get(cur, ()))
         self.store.delete_subtree(nid)
         prev = parent
         for q in keep:
@@ -5616,6 +7623,7 @@ class CanvasOverlay(QWidget):
                 self.items[x.id].relayout()
                 self.items[x.id].update()
         self.selected_id = self.active_id = q[j].id
+        self._bind_composer()
         self.refresh_modes()
         self.request_save()
 
@@ -5666,8 +7674,8 @@ class CanvasOverlay(QWidget):
         m.setStyleSheet(theme.MENU_CSS)
         m.setToolTipsVisible(True)
         acts = {}
-        acts[m.addAction(icon("terminal"), "在这里放 Agent 会话…")] = lambda: self.request_session_at(scene_pos)
-        a = m.addAction(icon("branch"), "顺便问一段本机对话…")
+        acts[m.addAction(icon("terminal"), "接入 Agent 会话…")] = lambda: self.request_session_at(scene_pos)
+        a = m.addAction(icon("branch"), "顺便问一句…")
         a.setToolTip("从本机的 Claude Code / Codex 对话记录里选一段，问一句；不需要终端")
         a.setObjectName("sdd-canvas-btw-record")
         a.setEnabled(self.sessions is not None)
@@ -5675,8 +7683,8 @@ class CanvasOverlay(QWidget):
         m.addSeparator()
         sel = self.selected_id or self.active_id
         if len(self.picked) > 1:
-            acts[m.addAction(icon("tidy"), f"整理选中的 {len(self.picked)} 个节点\tL")] = lambda: self.tidy("selection")
-            acts[m.addAction("取消选择\tEsc")] = self.clear_picks
+            acts[m.addAction(icon("tidy"), "整理选中\tL")] = lambda: self.tidy("selection")
+            acts[m.addAction(icon("close"), "取消选择\tEsc")] = self.clear_picks
         a = m.addAction(icon("tidy"), "整理这一块\tL")
         a.setEnabled(bool(sel and sel in self.store.nodes))
         acts[a] = lambda: self.tidy("component")
@@ -5717,6 +7725,11 @@ class CanvasOverlay(QWidget):
                 self.preview.show_for(it)
 
     def _on_session_changed(self, sid):
+        # 一次核对中的 node_changed 都已发完。此时一并提交到画布，
+        # 让同一事件中紧接着执行的定位和追问能找到刚同步的节点。
+        if self._session_sync.isActive():
+            self.sync()
+            return
         ses = self.store.sessions.get(sid)
         if ses is not None and ses.root in self.items:
             self.items[ses.root].update()
@@ -5724,10 +7737,9 @@ class CanvasOverlay(QWidget):
         self.request_save()
 
     def _on_session_node(self, nid):
-        self.sync()                       # 终端里进行的轮次会新增节点
-        if nid in self.items:
-            self._mark_dirty(nid)
-        self.refresh_modes()
+        # 导入和追赶历史会在一次事件中逐条通知。等这一批全部到齐再刷新画布。
+        if not self._session_sync.isActive():
+            self._session_sync.start()
         self.request_save()
 
     _spawn_at = None
@@ -5765,19 +7777,40 @@ class CanvasOverlay(QWidget):
         if why:
             self.flash(f"不能插话：{why}")
             return
+        source = self._input_meta
         self.composer.edit.clear()
         self.flash("正在插话…")
 
         def fail(why, state):
-            if state == "idle" and sid in self.store.sessions:
+            if (state == "idle" and sid in self.store.sessions and source is not None
+                    and source is self._input_meta and not source.get("compose")):
                 # 还没往终端里打字，Agent 就已经答完了：这句话照常发出 / 排队（不丢）
                 self.flash("Agent 刚答完，这句改成正常发送")
                 self.send_to_session(self.store.nodes[self.store.sessions[sid].root], text)
                 return
-            if state != "pasted" and not self.composer.edit.toPlainText():
-                self.composer.edit.setPlainText(text)        # 没往终端里打字：字还给输入框，不丢
+            if state != "pasted" and source is not None and not source.get("compose"):
+                if source is self._input_meta:
+                    self.composer.edit.setPlainText(text)
+                else:
+                    source["compose"] = text
+                    self.request_save()
             self.flash(f"没有插话：{why}", 8000)
         self.sessions.steer(sid, text, done=lambda _r: (self.sync(), self.request_save()), fail=fail)
+
+    def _revert_queue_edit(self):
+        n = self.store.nodes.get(self.selected_id)
+        if self.store.is_queued(n):
+            self._finish_queue_edit(n)
+
+    def _finish_queue_edit(self, n):
+        n.meta.pop("compose", None)
+        n.meta.pop("caret", None)
+        self.store.changed("node", n)
+        if n.id in self.items:
+            self.items[n.id].relayout()
+        if self.selected_id == n.id:
+            self.select(self.store.settled_tail(n.session_id).id, frame=False)
+        self.request_save()
 
     def send_to_session(self, n, text: str):
         """会话里的"提问"：永远落到链尾。链尾是草稿 → 用它；否则在链尾新起一轮。然后显式提交给 Agent。"""
@@ -5790,14 +7823,14 @@ class CanvasOverlay(QWidget):
             return
         settled = self.store.settled_tail(ses.id)
         queue = self.store.queue_of(ses.id)
-        if self.store.is_queued(n) and text:
+        if self.store.is_queued(n):
             # 选中的是一条排队的消息：回车 = 改它的文字（还没发出去，随时可以改）
+            if not text and not n.attachments:
+                self.flash("请填写问题，或撤销修改以保留原消息")
+                return
             n.prompt = text
-            self.composer.edit.clear()
-            if n.id in self.items:
-                self.items[n.id].relayout()
+            self._finish_queue_edit(n)
             self.flash("已修改这条排队的消息")
-            self.request_save()
             return
         if self.sessions.busy(ses.id) or (settled is not None and settled.status == PENDING) or queue:
             self.enqueue_to_session(ses, text)
@@ -5813,11 +7846,13 @@ class CanvasOverlay(QWidget):
                 return
             target = self.store.add_node(tail.id, text, (), DRAFT, session_id=ses.id)
         self.composer.edit.clear()
+        reveal = target.id != self.selected_id
         self.selected_id = self.active_id = target.id
         self.sync()
         self.sessions.submit(target)
         self.refresh_modes()
-        self.reposition_overlays()
+        if reveal:
+            self.view.glide(lambda: self._frame_selected(target.id))
         self.request_save()
 
     def enqueue_to_session(self, ses, text: str):
@@ -5837,15 +7872,18 @@ class CanvasOverlay(QWidget):
             target = self.store.add_node(tail.id, text, (), DRAFT, session_id=ses.id)
         target.meta["queue"] = {"at": time.time()}
         target.meta.pop("error", None)
+        if self.selected_id == target.id:
+            # 图片草稿本身变成了队尾。继续输入应该新排一条，不能悄悄改写刚排好的图文。
+            self.selected_id = self.active_id = self.store.settled_tail(ses.id).id
         self.composer.edit.clear()
+        self.store.changed("node", target)
         k = len(self.store.queue_of(ses.id))
         self.sync()
         # 选中不跟过去：接着打字回车就是再排一条（选中排着的那条再回车才是改它）
         self.refresh_modes()
         self.reposition_overlays()
         why = getattr(ses, "queue_paused", "")
-        self.flash(f"已排队（第 {k} 条）" + (f" · 队列暂停中：{why}，右键「继续发送」" if why
-                                          else " · 上一轮答完后自动发送"))
+        self.flash(f"已排队 #{k}" + (f" · 队列暂停中：{why}，右键「继续发送」" if why else ""))
         self.request_save()
         if self.sessions is not None and not self.sessions.busy(ses.id):
             self.sessions.check(ses.id)        # 其实已经空闲了：核对一下，空闲就按顺序发出
@@ -5899,16 +7937,23 @@ class CanvasOverlay(QWidget):
             if not rows:
                 self.flash("没有更早的轮次")
                 return
-            from PySide6.QtWidgets import QDialog, QDialogButtonBox, QLabel, QVBoxLayout
             from .session_dialog import HistoryStartPicker
-            dialog = QDialog(self)
-            dialog.setWindowTitle("导入更早的历史")
-            dialog.setMinimumWidth(460)
-            layout = QVBoxLayout(dialog)
+            dialog = theme.Dialog(self)
+            dialog.setObjectName("sdd-import-history")
+            dialog.setWindowTitle("补入更早的历史")
+            theme.styled(dialog, "dialog")
+            dialog.setMinimumWidth(480)
+            layout = dialog.chrome("补入更早的历史")
             source = "Agent 会话记录" if res["source"] == "transcript" else "终端回滚"
-            layout.addWidget(QLabel(f"{source}里还有 {len(rows)} 轮，从哪一轮开始补入："))
+            count = QLabel(f"{len(rows)} 轮")
+            count.setProperty("role", "meta")
+            count.setToolTip(f"来自{source}")
+            dialog.head_row.insertWidget(1, count)
             if res.get("note"):
-                layout.addWidget(QLabel(res["note"]))
+                note = QLabel(res["note"])
+                note.setWordWrap(True)
+                note.setProperty("role", "meta")
+                layout.addWidget(note)
             picker = HistoryStartPicker()
             picker.load(dict(res, existing=True))
             layout.addWidget(picker)
@@ -5933,14 +7978,11 @@ class CanvasOverlay(QWidget):
         ses = self.store.sessions.get(sid)
         if ses is None or self.sessions is None:
             return
-        from PySide6.QtWidgets import QMessageBox
-        r = QMessageBox.question(
-            self, "以彩色重新启动",
-            f"将结束窗格「{ses.target}」里现在的 {ses.provider_label}，在同一个窗格里用 "
-            f"{'claude --resume' if ses.provider == 'claude' else 'codex resume'} 接着同一段对话重新启动，"
-            "不再带 NO_COLOR。\n\n原命令里的模型等参数会保留；跳过权限的参数不会带上。",
-            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
-        if r != QMessageBox.Yes:
+        resume = "claude --resume" if ses.provider == "claude" else "codex resume"
+        if not theme.confirm(self, "以彩色重新启动",
+                             f"结束窗格「{ses.target}」里的 {ses.provider_label}，用 {resume} 接着同一段对话重启。",
+                             ok="重新启动",
+                             detail="不再带 NO_COLOR；原命令里的模型等参数会保留，跳过权限的参数不会带上。"):
             return
         self.flash(f"正在重新启动 {ses.provider_label}…")
         self.sessions.restart_colored(sid)
@@ -6052,15 +8094,26 @@ class CanvasOverlay(QWidget):
     def open_record_dialog(self):
         """对话框马上出现，本机记录在工作线程里读、读到一条显示一条（界面线程不等）。返回 (对话框, 读取任务)。"""
         from . import transcripts
+        from .config import data_dir
         from .qtutil import run_task
         dlg = ForkDialog(self, "", "", records=None)
         found = []
+        index = os.path.join(data_dir(), "record_index.json")
 
         def work(progress, cancel):
+            import inspect
+
             def each(info):
                 found.append(info)
                 progress(str(len(found) - 1))
-            return len(transcripts.recent_records(transcripts.PICK_LIMIT, each=each, cancel=cancel))
+            fn = transcripts.recent_records
+            try:
+                accepts_index = "index" in inspect.signature(fn).parameters
+            except (TypeError, ValueError):
+                accepts_index = False
+            if accepts_index:
+                return len(fn(transcripts.PICK_LIMIT, each=each, cancel=cancel, index=index))
+            return len(fn(transcripts.PICK_LIMIT, each=each, cancel=cancel))
 
         def fail(msg):
             dlg.loaded(-1, msg)
@@ -6164,6 +8217,7 @@ class CanvasOverlay(QWidget):
         会话节点 → 从这段会话问；旁问叶子 → 从同一段对话再问；空问题 → 弹出顺便问对话框。"""
         from . import diag
         diag.log("btw.composer", node=n.id, session=bool(n.session_id), leaf=n.origin == "fork", chars=len(question))
+        source = self._input_meta
         if n.session_id:
             m = self.fork_session(n.session_id, question or None, "btw")
         elif n.origin == "fork":
@@ -6174,8 +8228,13 @@ class CanvasOverlay(QWidget):
         else:
             self.flash("/btw 只能用在 Agent 会话上：先选中会话里的一个节点")
             return None
-        if m is not None:
-            self.composer.edit.clear()
+        if m is not None and source is not None:
+            if source is self._input_meta:
+                self.composer.edit.clear()
+            else:
+                source.pop("compose", None)
+                source.pop("caret", None)
+                self.request_save()
         return m
 
     def refork(self, nid, text=None):
@@ -6292,8 +8351,29 @@ class CanvasOverlay(QWidget):
         return True
 
     def _move_to(self, pos: dict, done=None):
-        """节点滑到新位置（数据立即更新，画面按刷新率过渡，快起慢停；连线跟着走）。"""
-        self.finish_moves()
+        """节点滑到新位置（数据立即更新，画面按刷新率过渡，快起慢停；连线跟着走）。
+        上一段还没走完（连着点开几个节点、整理时又点了一下）：从当前画面位置接着走向新终点，
+        不先跳到上一段的终点——像 UIKit 的可打断动画。上一段里这次没提到的节点继续走向它们原来的终点。"""
+        prev = self._move_anim
+        if prev is not None and prev.running:
+            prev.cancel()                       # 停在当前位置，不调 done
+            self._move_anim = None
+            # 中途只改一个节点时，整条链的旧目标也只需复制一次。
+            pos = pos.copy()
+            for nid in self._move_ids:
+                n = self.store.nodes.get(nid)
+                if n is not None and nid not in pos:
+                    pos[nid] = (n.x, n.y)
+        if done is not None:
+            self._move_callbacks.append(done)
+
+        def fin():
+            self._move_anim = None
+            self._move_ids.clear()
+            callbacks, self._move_callbacks = self._move_callbacks, []
+            for callback in callbacks:
+                callback()
+
         start = {}
         for nid, (x, y) in pos.items():
             n = self.store.nodes.get(nid)
@@ -6301,31 +8381,49 @@ class CanvasOverlay(QWidget):
             if n is None or it is None:
                 continue
             n.x, n.y = x, y
-            start[nid] = QPointF(it.pos())
+            origin = it.pos()
+            target = QPointF(x, y)
+            if origin != target:
+                start[nid] = origin, target - origin, target
+
+        if not start:
+            fin()
+            return
+
+        dpr = self.view.devicePixelRatioF() or 1.0
+
+        def snapped(p: QPointF) -> QPointF:
+            # 挪动时也对齐到设备像素：设备坐标缓存直接 1:1 贴，不因小数位移每帧重采样。
+            return QPointF(round(p.x() * dpr) / dpr, round(p.y() * dpr) / dpr)
 
         def step(t):
-            for nid, a in start.items():
+            changed = False
+            k = self.view.transform().m11() * self.devicePixelRatioF()
+            for nid, (origin, delta, target) in start.items():
                 it = self.items.get(nid)
                 if it is not None:
-                    b = QPointF(*pos[nid])
-                    it.setPos(a + (b - a) * t)
-            self.view.bg_dirty()
-            self.reposition_overlays()
+                    if t == 1:
+                        p = target
+                    else:
+                        p = origin + delta * t
+                        if k > 0:
+                            p = QPointF(round(p.x() * k) / k, round(p.y() * k) / k)
+                    if it.pos() != p:
+                        it.setPos(p)
+                        changed = True
+            if changed or t == 1:
+                self.view.bg_dirty(start)
+            # 展开时被点击的节点固定，只有邻居移动。重排静止的输入框会让
+            # Windows 每帧重新上传 4K 软件层。等邻居归位再检查遮挡。
+            if self.selected_id in start or t == 1:
+                self.reposition_overlays()
 
-        def fin():
-            for nid in start:
-                if nid in self.items:
-                    self.items[nid].setPos(QPointF(*pos[nid]))
-            self._move_anim = None
-            self.view.bg_dirty()
-            self.reposition_overlays()
-            if done:
-                done()
-
-        self._move_anim = motion.animate(("move", id(self)), self.MOVE_MS / 1000, step, motion.SMOOTH, fin)
+        self._move_ids = set(start)
+        anim = motion.animate(("move", id(self)), self.MOVE_MS / 1000, step, motion.SMOOTH, fin)
+        if anim.running:
+            self._move_anim = anim
 
     def finish_moves(self):
         """立刻跳到正在进行的整理动画的终点（新一次整理开始前、测试和截图用）。"""
         if self._move_anim is not None:
             self._move_anim.finish()
-        self._move_anim = None

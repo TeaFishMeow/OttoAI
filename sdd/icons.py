@@ -5,8 +5,9 @@
 - `icon(name)`：QIcon，按 normal / disabled / checked 自动换色。
 - `IconButton`：带稳定 objectName、中文无障碍名、提示（含快捷键）、键盘焦点、可辨认的按下态。
 
-图标只替代"一看就懂"的动作（关闭、设置、历史、全景、分叉、钉住……）。
-含义不唯一的概念（困惑阈值、冻结/跟随、上画布、提供方）仍然配文字。
+图标优先：工具条和弹窗里的动作默认只画图标（冻结/跟随、上画布、钉住、追问……都一样）。
+熟练用户靠位置和形状认按钮；名字、快捷键和补充说明都在提示（tooltip）和无障碍名里，不占界面。
+只有对话框底部的确认按钮（保存 / 问 / 启动）和会随状态改变含义的按钮（排队 / 插话）保留文字。
 """
 from __future__ import annotations
 
@@ -14,7 +15,7 @@ import math
 
 from PySide6.QtCore import QPointF, QRect, QRectF, QSize, Qt
 from PySide6.QtGui import QColor, QIcon, QIconEngine, QPainter, QPainterPath, QPen, QPixmap
-from PySide6.QtWidgets import QToolButton
+from PySide6.QtWidgets import QStyle, QStyleOptionToolButton, QStylePainter, QToolButton
 
 from . import theme
 
@@ -31,7 +32,9 @@ NAMES = {
     "spark": "预设", "image": "图片", "more": "更多", "pen": "圈画", "check": "完成",
     # 0.5.0
     "tidy": "整理", "terminal": "Agent 会话", "sync": "同步", "zoomin": "放大", "zoomout": "缩小",
-    "palette": "主题",
+    "palette": "主题", "previous": "上一张", "next": "下一张", "queue": "排队",
+    "tail": "回到会话末尾", "folder": "选择文件夹", "keyboard": "快捷键",
+    "lock": "锁定形态", "unlock": "解除锁定",
 }
 
 
@@ -94,6 +97,37 @@ def _path_for(name: str):
         p.closeSubpath()
         out.append((p, "stroke"))
         line((12, 13.5), (12, 20.5))
+    elif name in ("lock", "unlock"):
+        rrect(5, 11, 14, 10, 2.2)
+        p = P(QPointF(8.5, 11))
+        p.lineTo(QPointF(8.5, 7.5))
+        p.cubicTo(QPointF(8.5, 2.8), QPointF(15.5, 2.8), QPointF(15.5, 7.5))
+        if name == "lock":
+            p.lineTo(QPointF(15.5, 11))
+        out.append((p, "stroke"))
+        circle(12, 16, 1.2, "fill")
+    elif name == "previous":
+        line((15, 5), (8, 12), (15, 19))
+    elif name == "next":
+        line((9, 5), (16, 12), (9, 19))
+    elif name == "tail":
+        line((12, 3), (12, 16))
+        line((6, 10), (12, 16), (18, 10))
+        line((5, 21), (19, 21))
+    elif name == "queue":
+        line((3, 5), (18, 5))
+        line((3, 11), (9, 11))
+        line((3, 17), (7, 17))
+        circle(16, 15, 5.5)
+        line((16, 12), (16, 15), (18, 16))
+    elif name == "keyboard":
+        rrect(1.5, 5, 21, 14, 2.5)
+        for y in (9, 12):
+            for x in (6, 10, 14, 18):
+                circle(x, y, 0.9, "fill")
+        line((8, 15.5), (16, 15.5))
+    elif name == "folder":
+        line((2, 9), (2, 5), (9, 5), (12, 8), (22, 8), (22, 19), (2, 19), (2, 9))
     elif name == "send":
         p = P(QPointF(3.5, 11))
         for q in ((20.5, 3.5), (13.5, 20.5), (11, 13)):
@@ -334,15 +368,18 @@ class IconButton(QToolButton):
 
     def __init__(self, obj_name: str, icon_name: str, label: str = "", tip: str = "", shortcut: str = "",
                  parent=None, checkable=False, text: str = "", primary=False, size: int = theme.BTN,
-                 icon_px: int = theme.ICON):
+                 icon_px: int = theme.ICON, segment=False):
         super().__init__(parent)
+        if segment:                       # 分段控件里的一格：按下 = 浅一档的底 + 墨色图标（不是强调色铺底）
+            self.setProperty("segment", True)
         label = label or NAMES.get(icon_name, icon_name)
         self.setObjectName(obj_name)
         self.setAccessibleName(label)
         self.setAccessibleDescription(tip or label)
         self.setToolTip(tooltip(label, tip, shortcut))
         self.setCheckable(checkable)
-        self.setFocusPolicy(Qt.StrongFocus)
+        # 只接受 Tab 焦点：鼠标点过之后不顶着焦点环，也不把焦点从输入框里抢走；键盘用户照样能 Tab 到
+        self.setFocusPolicy(Qt.TabFocus)
         self.setCursor(Qt.PointingHandCursor)
         self.icon_name = icon_name
         if primary:
@@ -366,6 +403,9 @@ class IconButton(QToolButton):
     def refresh_icon(self):
         """按当前主题的墨色 / 按下色重建图标（切换主题时由 theme.apply 调用）。"""
         primary = bool(self.property("primary"))
+        if self.property("segment"):
+            self.setIcon(icon(self.icon_name, theme.MUTED, on_color=theme.INK))
+            return
         self.setIcon(icon(self.icon_name, theme.ON_ACCENT if primary else None, on_color=theme.ON_ACCENT))
 
     # ---- 按下的手感（像 iOS 按钮）：按下时图标轻轻缩小，松开后弹簧弹回。只给纯图标按钮；动效关闭时不做
@@ -401,14 +441,35 @@ class IconButton(QToolButton):
         super().mouseReleaseEvent(e)
         self._press_anim(False)
 
+    def changeEvent(self, e):
+        self._face = None
+        super().changeEvent(e)
+
     def paintEvent(self, e):
-        t = getattr(self, "_press_t", 0.0)
-        if abs(t) < 1e-3:
+        if self.toolButtonStyle() != Qt.ToolButtonIconOnly or self.menu() is not None:
             super().paintEvent(e)
             return
-        from PySide6.QtWidgets import QStyle, QStyleOptionToolButton, QStylePainter
+        # 样式类在模块顶部导入：这里每帧要跑十几次，函数内的 import 每次都要过 PySide 的导入钩子
         opt = QStyleOptionToolButton()
         self.initStyleOption(opt)
+        t = getattr(self, "_press_t", 0.0)
+        if abs(t) < 1e-3:
+            # 半透明工具条随画布重绘。只缓存当前状态的按钮，不把背后的画布烤进图里。
+            dpr = self.devicePixelRatioF()
+            # opt.iconSize 由本帧的 QStyleOption 持有，缓存里只保存数值。
+            key = (opt.state, opt.activeSubControls, opt.features, opt.icon.cacheKey(), opt.iconSize.toTuple(),
+                   opt.palette.cacheKey(), opt.rect.size().toTuple(), dpr)
+            face = getattr(self, "_face", None)
+            if face is None or face[0] != key:
+                pm = QPixmap(math.ceil(self.width() * dpr), math.ceil(self.height() * dpr))
+                pm.setDevicePixelRatio(dpr)
+                pm.fill(Qt.transparent)
+                with QPainter(pm) as painter:
+                    self.style().drawComplexControl(QStyle.CC_ToolButton, opt, painter, self)
+                self._face = key, pm
+            with QPainter(self) as painter:
+                painter.drawPixmap(0, 0, self._face[1])
+            return
         ic = opt.icon
         opt.icon = QIcon()                 # 底板照常由样式表画，图标自己按比例画
         p = QStylePainter(self)

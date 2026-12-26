@@ -17,32 +17,42 @@ from PySide6.QtWidgets import (QButtonGroup, QComboBox, QDialog, QFileDialog, QF
                                QWidget)
 
 from . import theme
-from .icons import icon
+from .icons import IconButton, icon
 from .qtutil import run_task
 
 
 def fill_start_combo(combo, rows, existing=False, times=(), query=""):
-    """Keep each option's original transcript index when the visible list is filtered."""
+    """从哪一轮开始导入。每项：提示词在前（主角），时间在右端角落（下拉列表里由 ListItemDelegate 画）；
+    轮次号和完整日期只用于搜索和提示。筛选后每项仍带原来的轮次序号。"""
     combo.clear()
     tokens = query.casefold().split()
+    corner = theme.ListItemDelegate.CORNER
+
+    def add(text, data, tip="", stamp=""):
+        combo.addItem(text, data)
+        k = combo.count() - 1
+        if tip:
+            combo.setItemData(k, tip, Qt.ToolTipRole)
+        if stamp:
+            combo.setItemData(k, stamp, corner)
+
     if not tokens:
-        combo.addItem(f"全部{'补入' if existing else '导入'}（{len(rows)} 轮）", 0)
+        add("全部补入" if existing else "全部", 0, stamp=f"{len(rows)} 轮")
     for i, (prompt, answer) in enumerate(rows):
         if i == 0 and not tokens:
             continue
-        stamp = datetime.fromtimestamp(times[i]).strftime("%Y-%m-%d %H:%M") if i < len(times) and times[i] else ""
-        label = f"第 {i + 1} 轮"
-        if stamp:
-            label += f" · {stamp}"
-        haystack = f"{label} {prompt} {answer}".casefold()
+        ts = times[i] if i < len(times) and times[i] else 0
+        stamp = datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M") if ts else ""
+        haystack = f"第 {i + 1} 轮 {stamp} {prompt} {answer}".casefold()
         if all(token in haystack for token in tokens):
-            preview = " ".join(prompt.split())
-            combo.addItem(f"{label} · {preview[:42]}{'…' if len(preview) > 42 else ''}", i)
-            combo.setItemData(combo.count() - 1, prompt[:700], Qt.ToolTipRole)
+            preview = " ".join(prompt.split()) or f"第 {i + 1} 轮"
+            short = f"{preview[:48]}{'…' if len(preview) > 48 else ''}"
+            add(short, i, f"第 {i + 1} 轮" + (f" · {stamp}" if stamp else "") + f"\n{prompt[:700]}",
+                theme.corner_time(ts) if ts else "")
     if not tokens:
-        combo.addItem("不导入" + ("" if existing else f"，只从现在开始（跳过已有 {len(rows)} 轮）"), -1)
+        add("不导入", -1, "" if existing else f"只从现在开始，跳过已有的 {len(rows)} 轮")
     if not combo.count():
-        combo.addItem("没有匹配的轮次", -1)
+        add("没有匹配的轮次", -1)
     combo.setCurrentIndex(0)
 
 
@@ -52,13 +62,17 @@ class HistoryStartPicker(QWidget):
         self.preview = {}
         self.search = QLineEdit()
         self.search.setAccessibleName("搜索会话历史")
-        self.search.setPlaceholderText("搜索提问、回答、轮次或时间")
+        self.search.setPlaceholderText("搜索")
+        self.search.setToolTip("按提问、回答、轮次或日期筛选")
         self.search.setClearButtonEnabled(True)
+        self.search.addAction(icon("search", theme.MUTED), QLineEdit.LeadingPosition)
         self.combo = QComboBox()
         self.combo.setAccessibleName("从哪一轮开始导入")
         self.combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.combo.setItemDelegate(theme.ListItemDelegate(self.combo))     # 下拉里：提示词在前，时间在右端
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(6)
         layout.addWidget(self.search)
         layout.addWidget(self.combo)
         self.search.textChanged.connect(self.filter)
@@ -84,82 +98,65 @@ class SessionDialog(theme.Dialog):
         self._task = None
         self.setWindowTitle("说的道理 · Agent 会话")
         self.setObjectName("sdd-session-dialog")
-        theme.styled(self, "dialog", lambda: f"""
-QToolButton[mode="true"], QToolButton[agent="true"] {{ background: transparent; color: {theme.MUTED_HEX};
-  border: 1px solid {theme.LINE_RGBA}; border-radius: 10px; padding: 8px 12px; }}
-QToolButton[mode="true"]:checked, QToolButton[agent="true"]:checked {{ background: {theme.rgba('accent', 60)};
-  color: {theme.INK_HEX}; border: 2px solid {theme.ACCENT_HEX}; }}
-QToolButton[mode="true"]:focus, QToolButton[agent="true"]:focus {{ border: 2px solid {theme.FOCUS_HEX}; }}
-QToolButton:disabled {{ color: {theme.rgba('muted', 90)}; }}""")
-        self.setMinimumWidth(460)
-        lay = self.chrome("Agent 会话", spacing=10)
+        theme.styled(self, "dialog")
+        self.setMinimumWidth(480)
+        lay = self.chrome("Agent 会话", spacing=12)
 
-        # ---- 方式：新建 / 接入
-        row = QHBoxLayout()
-        self.b_new = self._big("sdd-session-mode-new", "terminal", "新建会话", "在新的 tmux/psmux 会话里启动",
-                               "mode")
-        self.b_attach = self._big("sdd-session-mode-attach", "sync", "接入已有", "接入已经在跑 Agent 的会话",
-                                  "mode")
-        g = QButtonGroup(self)
-        g.setExclusive(True)
-        for b in (self.b_new, self.b_attach):
-            g.addButton(b)
-            row.addWidget(b, 1)
-        lay.addLayout(row)
+        # ---- 方式：新建 / 接入（分段控件）
+        self.b_new = self._seg("sdd-session-mode-new", "terminal", "新建", "在新的 tmux / psmux 会话里启动")
+        self.b_attach = self._seg("sdd-session-mode-attach", "sync", "接入", "接入已经在跑 Agent 的会话")
+        seg, self._mode_group = theme.segmented((self.b_new, self.b_attach), "sdd-session-mode")
+        lay.addWidget(seg)
 
         # ---- 新建
         self.page_new = QWidget()
-        f = QFormLayout(self.page_new)
-        f.setContentsMargins(0, 0, 0, 0)
-        agents = QHBoxLayout()
-        self.b_claude = self._big("sdd-session-claude", "spark", "Claude", "交互式 Claude Code", "agent")
-        self.b_codex = self._big("sdd-session-codex", "spark", "Codex", "交互式 Codex CLI", "agent")
-        ga = QButtonGroup(self)
-        ga.setExclusive(True)
-        for b in (self.b_claude, self.b_codex):
-            ga.addButton(b)
-            agents.addWidget(b, 1)
-        f.addRow("Agent", agents)
+        f = theme.form(self.page_new)
+        f.setContentsMargins(0, 2, 0, 0)
+        self.b_claude = self._seg("sdd-session-claude", "", "Claude", "交互式 Claude Code")
+        self.b_codex = self._seg("sdd-session-codex", "", "Codex", "交互式 Codex CLI")
+        agents, self._agent_group = theme.segmented((self.b_claude, self.b_codex), "sdd-session-agent")
+        self._row(f, "Agent", agents)
         wd = QHBoxLayout()
+        wd.setContentsMargins(0, 0, 0, 0)
+        wd.setSpacing(6)
         self.workdir = QLineEdit(getattr(settings, "agent_workdir", "") or os.path.expanduser("~"))
         self.workdir.setObjectName("sdd-session-workdir")
         self.workdir.setAccessibleName("工作目录")
-        b_pick = QPushButton("选择…")
-        b_pick.setObjectName("sdd-session-pickdir")
-        b_pick.setAccessibleName("选择工作目录")
+        b_pick = IconButton("sdd-session-pickdir", "folder", "选择工作目录", size=theme.FIELD_H, icon_px=17)
         b_pick.clicked.connect(self._pick_dir)
         wd.addWidget(self.workdir, 1)
         wd.addWidget(b_pick)
-        f.addRow("工作目录", wd)
+        self._row(f, "目录", wd)
         self.name = QLineEdit()
         self.name.setObjectName("sdd-session-name")
+        self.name.setAccessibleName("会话名")
         self.name.setPlaceholderText("自动")
-        f.addRow("会话名", self.name)
+        self._row(f, "名称", self.name)
         lay.addWidget(self.page_new)
 
         # ---- 接入
         self.page_attach = QWidget()
-        f = QFormLayout(self.page_attach)
-        f.setContentsMargins(0, 0, 0, 0)
+        f = theme.form(self.page_attach)
+        f.setContentsMargins(0, 2, 0, 0)
         self.session = QComboBox()
         self.session.setObjectName("sdd-session-target")
         self.session.setEditable(True)
         self.session.setAccessibleName("tmux / psmux 会话名")
-        self.session.lineEdit().setPlaceholderText("会话名，例如 work")
+        self.session.lineEdit().setPlaceholderText("work")
         self.session.setEditText(preset_session)
-        f.addRow("会话", self.session)
+        self._row(f, "会话", self.session)
         self.pane = QComboBox()
         self.pane.setObjectName("sdd-session-pane")
-        self.pane_label = QLabel("窗格")
-        f.addRow(self.pane_label, self.pane)
+        self.pane.setAccessibleName("窗格")
+        self.pane_label = self._row(f, "窗格", self.pane)
         self.history_picker = HistoryStartPicker()
         self.start = self.history_picker.combo
         self._history_preview = None
         self.start.setObjectName("sdd-session-start")
         self.start.setAccessibleName("从哪一轮开始导入")
         self.start.setToolTip("从哪一轮开始放到画布上")
-        self.start_label = QLabel("导入历史")
-        f.addRow(self.start_label, self.history_picker)
+        self.start_label = self._row(f, "历史", self.history_picker)
+        self.start_label.setToolTip("从哪一轮开始放到画布上")
         self._show_start(False)
         self.pane.currentIndexChanged.connect(lambda _i: self._load_history())
         lay.addWidget(self.page_attach)
@@ -168,9 +165,11 @@ QToolButton:disabled {{ color: {theme.rgba('muted', 90)}; }}""")
         self.status = QLabel()
         self.status.setObjectName("sdd-session-status")
         self.status.setWordWrap(True)
-        self.status.setProperty("role", "muted")
+        self.status.setProperty("role", "meta")
+        self.status.hide()
         lay.addWidget(self.status)
         btns = QHBoxLayout()
+        btns.setContentsMargins(0, 4, 0, 0)
         btns.addStretch(1)
         self.b_cancel = QPushButton("取消")
         self.b_cancel.clicked.connect(self.reject)
@@ -195,21 +194,37 @@ QToolButton:disabled {{ color: {theme.rgba('muted', 90)}; }}""")
         self._list_sessions()
 
     # ------------------------------------------------------------ 外观
-    def _big(self, name, ic, text, tip, kind) -> QToolButton:
-        b = QToolButton()
-        b.setObjectName(name)
-        b.setProperty(kind, True)
-        b.setCheckable(True)
-        b.setIcon(icon(ic))
-        b.setIconSize(QSize(20, 20))
-        b.setText(text)
-        b.setToolTip(tip)
-        b.setAccessibleName(text)
-        b.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
-        b.setFocusPolicy(Qt.StrongFocus)
-        b.setMinimumHeight(42)
-        b.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)     # 并排的两个一样宽
-        return b
+    LABEL_W = 52
+
+    def _seg(self, name, ic, text, tip) -> QToolButton:
+        return theme.segment_button(name, text, tip, ic)
+
+    def _row(self, f, text, field):
+        lab = theme.field_label(text)
+        lab.setFixedWidth(self.LABEL_W)
+        if isinstance(field, QWidget):
+            lab.setBuddy(field)
+        f.addRow(lab, field)
+        return lab
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        # 打开就能打字：焦点给输入框，而不是分段按钮（否则一打开就顶着一圈焦点环）。
+        # 等这一轮事件结束再给：Qt 显示窗口时会以 Tab 的名义把焦点交给链上第一个，并整段选中里面的字
+        QTimer.singleShot(0, self._focus_main)
+
+    def _focus_main(self):
+        try:
+            if not self.isVisible():
+                return
+        except RuntimeError:                         # 对话框已经销毁
+            return
+        if self.b_new.isChecked():
+            self.workdir.setFocus(Qt.OtherFocusReason)
+            self.workdir.deselect()                  # 只放光标，不整段选中（整段高亮像是出了什么事）
+            self.workdir.end(False)
+        else:
+            self.session.setFocus(Qt.OtherFocusReason)
 
     def _fill_agents(self):
         """本机找得到的 Agent 才可选；默认选第一个可用的（已登录优先）。"""
@@ -234,6 +249,13 @@ QToolButton:disabled {{ color: {theme.rgba('muted', 90)}; }}""")
         self.page_new.setVisible(new)
         self.page_attach.setVisible(not new)
         self.b_ok.setText("启动" if new else "接入")
+        if new and self._task is None:
+            self.say("")                          # 接入页的提示不带到新建页
+        elif not new and getattr(self, "_no_sessions", False) and not self.status.text():
+            self.say("没有正在运行的 tmux/psmux 会话")
+        # 原来有焦点的输入框被藏起来时，Qt 会把焦点交给链上的下一个——「取消」，于是它顶着焦点环。直接给新页的主输入框
+        if self.isVisible():
+            self._focus_main()
         self._update_ok()
         self.adjustSize()
 
@@ -252,8 +274,9 @@ QToolButton:disabled {{ color: {theme.rgba('muted', 90)}; }}""")
             self.workdir.setText(d)
 
     def say(self, text, error=False):
-        self.status.setProperty("role", "error" if error else "muted")
+        self.status.setProperty("role", "error" if error else "meta")
         self.status.setText(text)
+        self.status.setVisible(bool(text))
         self.status.style().unpolish(self.status)
         self.status.style().polish(self.status)
 
@@ -269,7 +292,8 @@ QToolButton:disabled {{ color: {theme.rgba('muted', 90)}; }}""")
                                      f"{name}" + (f"   · {tag}" if tag else ""), name)
             self.session.setEditText(cur or (next((n for n, k in rows if k), "") if not self.b_new.isChecked() else ""))
             self.session.blockSignals(False)
-            if not rows:
+            self._no_sessions = not rows
+            if not rows and not self.b_new.isChecked():
                 self.say("没有正在运行的 tmux/psmux 会话")
             self._probe()
 
@@ -306,19 +330,16 @@ QToolButton:disabled {{ color: {theme.rgba('muted', 90)}; }}""")
             self.start.clear()
             self._history_preview = res
             rows = res["rows"]
-            if res.get("existing"):
-                self.start_label.setText("补入更早的历史")
-            else:
-                self.start_label.setText("导入历史")
+            self.start_label.setText("补入" if res.get("existing") else "历史")
+            src = "Agent 保存的会话记录" if res.get("source") == "transcript" else "终端回滚"
+            self.start_label.setToolTip(("已在画布上：补入更早的历史" if res.get("existing") else
+                                         "从哪一轮开始放到画布上") + f"\n{len(rows)} 轮 · 来自{src}")
             if not rows:
-                if res.get("existing"):
-                    self.say("已在画布上，历史都在链上")
+                self.say("已在画布上" if res.get("existing") else "")
                 return
             self.history_picker.load(res)
             self._show_start(True)
-            src = "Agent 保存的会话记录" if res["source"] == "transcript" else "终端回滚"
-            self.say(("已在画布上 · " if res.get("existing") else "") + f"{len(rows)} 轮（{src}）"
-                     + (f" · {res['note']}" if res.get("note") else ""))
+            self.say(res.get("note") or "")          # 只有真正的提醒才占一行；轮数、来源在提示里
             self.adjustSize()
 
         from .sessions import tagged
@@ -342,20 +363,19 @@ QToolButton:disabled {{ color: {theme.rgba('muted', 90)}; }}""")
             for p, k, why in found:
                 tag = {"claude": "Claude", "codex": "Codex"}.get(k, "")
                 self.pane.addItem(icon("terminal") if k else icon("more"),
-                                  f"{p.window}.{p.pane}  {p.pane_id}  {tag or p.command}", f"{p.window}.{p.pane}")
+                                  f"{tag or p.command}  ·  {p.window}.{p.pane}", f"{p.window}.{p.pane}")
+                self.pane.setItemData(self.pane.count() - 1, f"{p.window}.{p.pane}  {p.pane_id}  {p.command}",
+                                      Qt.ToolTipRole)
             if agents:
                 self.pane.setCurrentIndex(next(i for i, t in enumerate(found) if t[1]))
             many = len(found) > 1
             self.pane.setVisible(many)
             self.pane_label.setVisible(many)
             if not agents:
-                self.say(f"会话「{name}」里没有找到正在运行的 Claude / Codex"
+                self.say(f"「{name}」里没有在跑的 Claude / Codex"
                          + (f"：{found[0][2]}" if len(found) == 1 else ""), error=True)
-            elif len(agents) > 1:
-                self.say(f"{len(agents)} 个窗格在跑 Agent")
             else:
-                p, k, why = agents[0]
-                self.say(f"{k} · 窗格 {p.window}.{p.pane}")
+                self.say("")                      # 找到了：窗格下拉已经说明一切（只有一个时连它也不显示）
             self.adjustSize()
 
         def fail(msg):
@@ -373,12 +393,13 @@ QToolButton:disabled {{ color: {theme.rgba('muted', 90)}; }}""")
             kind = "claude" if self.b_claude.isChecked() else "codex"
             wd = os.path.expanduser(self.workdir.text().strip() or "~")
             name = self.name.text().strip()
-            self.say(f"正在启动 {kind.capitalize()}…（目录信任等提示请在终端里确认）")
+            self.say(f"正在启动 {kind.capitalize()}…")
+            self.status.setToolTip("目录信任等提示请在终端里确认")
             prepare = (lambda: self.m.prepare_create(kind, wd, name))
         else:
             name = self._session_name()
             pane = self.pane.currentData() if self.pane.isVisible() else ""
-            self.say(f"正在核对「{name}」…")
+            self.say(f"正在接入「{name}」…")
             prepare = (lambda: self.m.prepare_attach(name, pane or ""))
         start = self.start.currentData() if not self.b_new.isChecked() and self.start.count() else -1
         preview = self._history_preview

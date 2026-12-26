@@ -270,6 +270,8 @@ def test_blockers(tmp_path):
     class Rec:
         state = "recording"
     assert updater.blockers(st, sm, Rec()) == ["正在录屏"]
+    Rec.state = "stopping"
+    assert updater.blockers(st, sm, Rec()) == ["正在录屏"]
 
 
 def test_blockers_ignore_orphan_session_turn(tmp_path):

@@ -88,7 +88,7 @@ def test_ctrl_click_pick_group_drag_and_tidy(app, menus):
     for k in kids[1:3]:
         click(c, c.items[k.id], Qt.ControlModifier)
     assert c.picked == {kids[1].id, kids[2].id}
-    assert "已选 2 个" in c.hint.text() and not c.composer.isVisible()
+    assert "L 整理" in c.hint.text() and not c.composer.isVisible()
     click(c, c.items[kids[1].id], Qt.ControlModifier)                 # 再 Ctrl+单击 = 移出
     assert c.picked == {kids[2].id}
     click(c, c.items[kids[3].id], Qt.ControlModifier)
@@ -113,7 +113,7 @@ def test_ctrl_click_pick_group_drag_and_tidy(app, menus):
     # 右键其中一个 = 批量菜单
     c.right_click(c.items[kids[1].id], QPoint(5, 5), QPoint(5, 5))
     name, texts = menus["menus"][-1]
-    assert name == "sdd-picked-menu" and texts[0].startswith("整理选中的 3 个节点")
+    assert name == "sdd-picked-menu" and texts[0].startswith("整理选中")
     # L = 整理选中
     QTest.keyClick(c, Qt.Key_L)
     c.finish_moves()
@@ -146,6 +146,27 @@ def test_ctrl_drag_rubber_band(app):
     mouse(v, QEvent.MouseButtonPress, far)
     mouse(v, QEvent.MouseButtonRelease, far, Qt.NoModifier, Qt.LeftButton, Qt.NoButton)
     assert c.picked == set()
+    # Windows 可以把最后几次移动合并到松手里。
+    mouse(v, QEvent.MouseButtonPress, start, Qt.ControlModifier)
+    mouse(v, QEvent.MouseButtonRelease, p1, Qt.ControlModifier, Qt.LeftButton, Qt.NoButton)
+    assert {kids[1].id, kids[2].id} <= c.picked
+    assert a.id not in c.picked
+
+
+def test_modified_keys_do_not_trigger_canvas_letters(app, monkeypatch):
+    c = show(app)
+    root, _, _ = forest(app)
+    c.select(root.id, frame=False)
+    actions = []
+    monkeypatch.setattr(c, "node_action", lambda *args: actions.append(args))
+    monkeypatch.setattr(c, "tidy", lambda scope: actions.append(scope))
+    c.view.setFocus()
+    for key in (Qt.Key_1, Qt.Key_B, Qt.Key_G, Qt.Key_H, Qt.Key_L):
+        QTest.keyClick(c.view, key, Qt.ControlModifier)
+    assert not c.picked and root.mode == "auto" and not c.b_hist.isChecked()
+    assert not actions
+    QTest.keyClick(c.view, Qt.Key_L, Qt.ControlModifier | Qt.ShiftModifier)
+    assert actions == ["scale"]
 
 
 # ---------------------------------------------------------------- 连线：挂点到挂点，按位置自适应
@@ -467,7 +488,7 @@ def test_record_dialog_fills_without_blocking(app, tmp_path, monkeypatch):
     assert not dlg.ok_btn.isEnabled()
     gate.set()
     assert wait_until(lambda: dlg.list.count() == 3, 5)
-    assert wait_until(lambda: dlg.status.text().startswith("共 3 段"), 5)
+    assert wait_until(lambda: dlg.done_loading, 5) and dlg.status.text() == ""     # 读完不再写数量
     dlg.edit.setPlainText("问一句")
     assert dlg.ok_btn.isEnabled() and dlg.record() is recs[0]
     dlg.reject()

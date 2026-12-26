@@ -14,7 +14,7 @@ from .ai import Client
 from .canvas import CanvasOverlay
 from .capture import RegionSelector
 from .config import data_dir, load_settings, save_settings
-from .gloss import GlossOverlay
+from .gloss import Explanations, GlossOverlay
 from .icons import icon
 from .qtutil import STYLE, app_icon, image_png
 from PySide6.QtGui import QColor
@@ -56,7 +56,9 @@ class App(QObject):
         QTimer.singleShot(0, self.sessions.resume_pending)   # 上次退出时已送达、还没收到回答的那一轮接着等
         self.selector = None
         self.gloss_overlay = None
+        self.explanations = Explanations(self)
         self.recorder = None
+        self._quit_after_record = False
         self.settings_dialog = None
 
         self.bridge = Bridge()
@@ -137,7 +139,7 @@ class App(QObject):
         if ev == "start":
             if self.selector is not None:
                 return
-            self._open_selector(self._on_capture_selected, "截图提问", external=True,
+            self._open_selector(self._on_capture_selected, "", external=True,
                                 start=physical_to_logical(x, y))
         elif ev == "end" and self.selector is not None and self.selector.external:
             self.selector.finish_external()
@@ -146,13 +148,14 @@ class App(QObject):
     def _open_selector(self, on_selected, hint, external=False, start=None, mode="capture"):
         if self.selector is not None:
             self.selector.close()
-        self.selector = RegionSelector(hint, external, start, mode=mode)
-        self.selector.selected.connect(on_selected)
-        self.selector.destroyed.connect(lambda *_: setattr(self, "selector", None))
-        self.selector.show()
+        selector = RegionSelector(hint, external, start, mode=mode)
+        self.selector = selector
+        selector.selected.connect(on_selected)
+        selector.destroyed.connect(lambda *_: setattr(self, "selector", None) if self.selector is selector else None)
+        selector.show()
 
     def start_capture(self):
-        self._open_selector(self._on_capture_selected, "截图提问")
+        self._open_selector(self._on_capture_selected, "")
 
     def _on_capture_selected(self, img, rect, frozen, screen):
         cap = self.store.add_capture_png(image_png(img), img.width(), img.height(),
@@ -162,10 +165,10 @@ class App(QObject):
     # ------------------------------------------------------------ 录屏
     def toggle_record(self):
         """同一个快捷键：没在录 -> 框选并开始；正在录 -> 完成。"""
-        if self.recorder is not None and self.recorder.state == "recording":
+        if self.recorder is not None:
             self.recorder.stop()
             return
-        self._open_selector(self._on_record_selected, "录屏", mode="record")
+        self._open_selector(self._on_record_selected, "", mode="record")
 
     def _on_record_selected(self, img, rect, frozen, screen, grab_fn=None, show_chrome=True):
         s = self.settings
@@ -173,16 +176,23 @@ class App(QObject):
                        hotkey=s.hotkey_record, grab_fn=grab_fn, show_chrome=show_chrome)
         self.recorder = rec
         rec.finished.connect(self._on_record_finished)
-        rec.cancelled.connect(lambda: setattr(self, "recorder", None))
-        rec.failed.connect(lambda msg: (setattr(self, "recorder", None), self.notify("录屏失败", msg)))
-        self._update_record_action()
+        rec.cancelled.connect(self._on_record_finished)
+        rec.failed.connect(self._on_record_failed)
         rec.start()
+        self._update_record_action()
         return rec
 
-    def _on_record_finished(self, cid):
+    def _on_record_failed(self, message):
+        self.notify("录屏失败", message)
+        self._on_record_finished()
+
+    def _on_record_finished(self, cid=""):
         self.recorder = None
         self._update_record_action()
-        self.canvas.start_carry(cid)
+        if self._quit_after_record:
+            QTimer.singleShot(0, self.quit)
+        elif cid:
+            self.canvas.start_carry(cid)
 
     def _update_record_action(self):
         if hasattr(self, "act_rec"):
@@ -193,7 +203,7 @@ class App(QObject):
     def start_gloss(self):
         if self.gloss_overlay is not None:
             self.gloss_overlay.close()
-        self._open_selector(self._on_gloss_selected, "划线读屏", mode="gloss")
+        self._open_selector(self._on_gloss_selected, "", mode="gloss")
 
     def _on_gloss_selected(self, img, rect, frozen, screen):
         cap = self.store.add_capture_png(image_png(img), img.width(), img.height(),
@@ -202,8 +212,13 @@ class App(QObject):
 
     def open_gloss_view(self, capture_id, gloss_id):
         g = self.store.glosses.get(gloss_id) if gloss_id else self.store.gloss_for_capture(capture_id)
+        try:
+            overlay = GlossOverlay(self, capture_id, None, gloss=g, viewer=True)
+        except FileNotFoundError as e:
+            self.canvas.flash(str(e))
+            return
         self.canvas.hide_canvas()
-        self._show_gloss(GlossOverlay(self, capture_id, None, gloss=g, viewer=True))
+        self._show_gloss(overlay)
 
     def _show_gloss(self, ov):
         if self.gloss_overlay is not None:
@@ -243,7 +258,7 @@ class App(QObject):
         f = self.act_update.font()
         f.setBold(True)
         self.act_update.setFont(f)
-        self.act_update_now = m.addAction("现在就升级（不再等待）", self.updates.install_now)
+        self.act_update_now = m.addAction("立即升级", self.updates.install_now)
         self.act_update_cancel = m.addAction("取消升级", self.updates.cancel)
         self.sep_update = m.addSeparator()
         m.addAction(icon("capture", MENU_INK), f"截图提问\t{s.hotkey_capture}", self.start_capture)
@@ -261,7 +276,7 @@ class App(QObject):
             self.act_auto.toggled.connect(set_autostart)
             m.addAction(self.act_auto)
         m.addAction(icon("settings", MENU_INK), "设置…", self.open_settings)
-        m.addAction(icon("image", MENU_INK), "打开数据目录", lambda: open_path(self.store.data_dir))
+        m.addAction(icon("folder", MENU_INK), "数据目录", lambda: open_path(self.store.data_dir))
         about = m.addMenu(f"关于 {__version__}")
         about.addAction("检查更新", lambda: self.updates.check(True))
         self.act_update_auto = QAction("自动检查更新", about, checkable=True,
@@ -269,8 +284,8 @@ class App(QObject):
         self.act_update_auto.toggled.connect(self.updates.set_auto)
         about.addAction(self.act_update_auto)
         about.addSeparator()
-        about.addAction("项目主页与源码", lambda: open_url(f"https://github.com/{updater_repo()}"))
-        about.addAction("许可证（GPLv3）与第三方声明", self.open_licenses)
+        about.addAction("主页", lambda: open_url(f"https://github.com/{updater_repo()}"))
+        about.addAction("许可证", self.open_licenses)
         m.addSeparator()
         m.addAction(icon("close", MENU_INK), "退出", self.quit)
         self.tray_menu = m
@@ -280,10 +295,10 @@ class App(QObject):
         self._refresh_update_actions()
         self.tray.show()
         if first:
-            if "--updated" in sys.argv:
-                self.notify("说的道理", f"已升级到 {__version__}，画布和会话都在。")
-            else:
-                self.notify("说的道理", "已在托盘运行")
+            if getattr(self.store, "load_error", ""):
+                self.notify("说的道理 · 画布存档有问题", self.store.load_error + "（点这里打开数据目录）", "store")
+            elif "--updated" in sys.argv:
+                self.notify("说的道理", f"已升级到 {__version__}")
 
     def notify(self, title, msg, kind=""):
         self._last_balloon = kind
@@ -296,6 +311,8 @@ class App(QObject):
     def _on_balloon_clicked(self):
         if self._last_balloon == "update":
             self.updates.upgrade()
+        elif self._last_balloon == "store":
+            open_path(self.store.data_dir)
 
     def _on_update_action(self):
         u = self.updates
@@ -375,6 +392,14 @@ class App(QObject):
         self._make_tray(first=False)
 
     def quit(self):
+        if self.recorder is not None:
+            self._quit_after_record = True
+            self.recorder.stop()
+            return
+        if self.gloss_overlay is not None:
+            self.gloss_overlay.close()
+        self.explanations.cancel()
+        self.canvas.shutdown_typesetting()
         self.sessions.shutdown()      # 只停止等待；终端里的 Agent 照常运行，下次启动接着收回答
         self.store.save()
         save_settings(self.settings)
@@ -471,6 +496,10 @@ def open_path(p):
 
 
 def main():
+    # 公式精排、记录解析等后台线程是纯 Python，会占着 GIL。默认每 5ms 才交还一次，界面线程每次从 Qt 回到
+    # Python（绘制、事件、动画的每一帧要来回很多次）都可能多等 5ms，流式回答时实测单次排版 p90 32ms、最长 78ms。
+    # 1ms 时为 p90 约 15ms、最长约 30ms，后台多出的切换开销可以忽略。
+    sys.setswitchinterval(0.001)
     QApplication.setHighDpiScaleFactorRoundingPolicy(Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
     qapp = QApplication(sys.argv)
     qapp.setQuitOnLastWindowClosed(False)
@@ -528,13 +557,20 @@ def main():
     if not os.environ.get("SDD_HOME"):
         hold_running_mutex()
 
-    app = App(qapp)
+    try:
+        app = App(qapp)
+    except OSError as exc:
+        server.close()
+        QMessageBox.critical(None, "说的道理 · 启动失败",
+                             f"无法打开或保存应用数据。请检查文件占用、磁盘空间和读写权限后重试。\n\n{exc}")
+        return 1
 
     def on_conn():
         c = server.nextPendingConnection()
         c.readyRead.connect(lambda: (c.readAll(), app.canvas.show_canvas()))
 
     server.newConnection.connect(on_conn)
+    qapp.aboutToQuit.connect(app.canvas.shutdown_typesetting)
     if "--canvas" in sys.argv:
         QTimer.singleShot(300, app.canvas.show_canvas)
     return qapp.exec()

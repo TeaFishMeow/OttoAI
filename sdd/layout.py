@@ -16,7 +16,7 @@ from typing import Optional
 from .store import DONE, DRAFT, ERROR, PENDING, STREAMING, Node, Store
 
 
-def resolve_mode(store: Store, node: Node, active_id: Optional[str]) -> str:
+def resolve_mode(store: Store, node: Node, active_id: Optional[str], *, child_count=None) -> str:
     if node.mode != "auto":
         if node.id == active_id and is_locked(node) and node.mode != "open":
             return "open"       # 锁定了形态的节点：点它照样临时展开，点别处回到锁定的形态
@@ -27,8 +27,9 @@ def resolve_mode(store: Store, node: Node, active_id: Optional[str]) -> str:
         return "open"
     if node.id == active_id:
         return "open"
-    kids = store.children(node.id)
-    if node.parent is None or len(kids) != 1:
+    if child_count is None:
+        child_count = len(store.children(node.id))
+    if node.parent is None or child_count != 1:
         return "card"
     # 激活节点的父节点不再跟着变成卡片：用户反馈「点一个，周围的也展开了，变成一坨」——只有被点的那个变大
     return "dot"
@@ -80,15 +81,6 @@ def roots_of(store: Store) -> list:
     return sorted(rs, key=lambda n: (n.created, n.id))
 
 
-def _child_index(store: Store) -> dict:
-    """一次扫描建 {parent_id: [child_id, ...]}，顺序与 store.children 完全一致
-    （按 created 稳定排序，平局保持 store.nodes 的插入顺序）。避免每条边都扫全部节点。"""
-    kids: dict = {}
-    for n in store.nodes.values():
-        kids.setdefault(n.parent, []).append(n)
-    return {p: [c.id for c in sorted(v, key=lambda n: n.created)] for p, v in kids.items()}
-
-
 def component_of(store: Store, nid: str, kids: dict = None) -> list:
     """nid 所在连通块的全部节点 id（从根开始的先序）。"""
     cur = store.nodes.get(nid)
@@ -101,7 +93,7 @@ def component_of(store: Store, nid: str, kids: dict = None) -> list:
 
 def _preorder(store: Store, rid: str, kids: dict = None) -> list:
     """迭代先序（孩子按创建时间）。深链不会触发递归上限。"""
-    return _walk(rid, kids if kids is not None else _child_index(store))[0]
+    return _walk(rid, kids if kids is not None else store.child_index())[0]
 
 
 def _walk(rid: str, kids: dict) -> tuple:
@@ -251,7 +243,7 @@ def _push_clear(store: Store, pos: dict, size) -> dict:
 
 def tidy_component(store: Store, nid: str, size, width: float = WRAP_W) -> dict:
     """整理 nid 所在的连通块（以它的根的当前位置为锚点）。返回该块的新位置；其他节点不动。"""
-    kids = _child_index(store)
+    kids = store.child_index()
     ids = component_of(store, nid, kids)
     if not ids:
         return {}
@@ -266,7 +258,7 @@ def tidy_all(store: Store, size, width: float = WRAP_W) -> dict:
         return {}
     x0 = min(n.x for n in store.nodes.values())
     y0 = min(n.y for n in store.nodes.values())
-    kids = _child_index(store)
+    kids = store.child_index()
     blocks = [_normalized(layout_tree(r.id, kids, size, width), size) for r in roots_of(store)]
     return _shelves(blocks, x0, y0, width)
 
@@ -278,7 +270,7 @@ def tidy_subset(store: Store, ids, size, width: float = WRAP_W) -> dict:
     if not ids:
         return {}
     sel = set(ids)
-    full = _child_index(store)
+    full = store.child_index()
     kids = {p: [c for c in cs if c in sel] for p, cs in full.items() if p in sel}
     roots = sorted((store.nodes[i] for i in ids if store.nodes[i].parent not in sel),
                    key=lambda n: (n.created, n.id))
@@ -318,10 +310,11 @@ def _beyond(p, s, r, d, gap):
     return x, y
 
 
-def hangers(store: Store, home: dict) -> dict:
+def hangers(store: Store, home: dict, kids=None) -> dict:
     """{节点: 挂在它下面的旁支里的全部节点}。旁支 = 原位在它正下方、向右缩进的孩子（整理时挂件的样子）及其子树。
     它被挤开时，挂件跟着一起走，不会留在原地、连线拐回去。"""
-    kids = _child_index(store)
+    if kids is None:
+        kids = store.child_index()
     out = {}
     for nid, cs in kids.items():
         if nid is None or nid not in home:

@@ -19,7 +19,7 @@ class RegionSelector(QWidget):
     selected = Signal(QImage, QRect, object, object)
     cancelled = Signal()
 
-    def __init__(self, hint: str = "拖动框选 · 单击=整屏 · Esc 取消", external: bool = False, start=None,
+    def __init__(self, hint: str = "", external: bool = False, start=None,
                  mode: str = "capture"):
         super().__init__(None, Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
         self.setAttribute(Qt.WA_DeleteOnClose)
@@ -139,7 +139,8 @@ class RegionSelector(QWidget):
             p.drawText(lab, Qt.AlignCenter, txt)
         f.setPixelSize(13)
         p.setFont(f)
-        tw = p.fontMetrics().horizontalAdvance(self.hint) + 52
+        # 没有提示文字时只剩一枚图标：颜色 + 图标就说明了这是截图 / 录屏 / 划线
+        tw = p.fontMetrics().horizontalAdvance(self.hint) + 52 if self.hint else 34
         box = QRectF((self.width() - tw) / 2, 20, tw, 34)
         if not r.isNull() and box.adjusted(-8, -8, 8, 8).intersects(QRectF(r)):
             box.moveBottom(self.height() - 20)          # 选区碰到提示：提示让到底部，不挡要框的内容
@@ -149,6 +150,9 @@ class RegionSelector(QWidget):
             p.setPen(QPen(edge, 1))
             p.setBrush(surface)
             p.drawRoundedRect(box, 17, 17)
-            draw_icon(p, ic, QRectF(box.left() + 13, box.top() + 8, 18, 18), col)
-            p.setPen(theme.INK)
-            p.drawText(box.adjusted(38, 0, -14, 0), Qt.AlignVCenter | Qt.AlignLeft, self.hint)
+            if self.hint:
+                draw_icon(p, ic, QRectF(box.left() + 13, box.top() + 8, 18, 18), col)
+                p.setPen(theme.INK)
+                p.drawText(box.adjusted(38, 0, -14, 0), Qt.AlignVCenter | Qt.AlignLeft, self.hint)
+            else:
+                draw_icon(p, ic, QRectF(box.center().x() - 9, box.top() + 8, 18, 18), col)

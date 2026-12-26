@@ -24,6 +24,9 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 @pytest.fixture
 def home(tmp_path, monkeypatch):
     monkeypatch.setenv("SDD_HOME", str(tmp_path))
+    if sys.platform == "win32":
+        # 离屏 App 实例不能抢占桌面上正在使用的全局快捷键或安装鼠标钩子。
+        monkeypatch.setattr("sdd.app.App.start_hooks", lambda self: None)
     return tmp_path
 
 

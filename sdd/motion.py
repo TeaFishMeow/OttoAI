@@ -115,12 +115,60 @@ def approach(cur: float, target: float, dt: float, tau: float) -> float:
     return target + (cur - target) * math.exp(-dt / tau)
 
 
+def scroll_step(current: float, target: float, velocity: float, dt: float):
+    """临界阻尼的解析解。连续滚轮输入保留速度，目标因文档重排缩短时也不越界。"""
+    omega = 32.0
+    distance = target - current
+    if velocity * distance <= 0:
+        velocity = 0.0
+    elif abs(velocity) > omega * abs(distance):
+        velocity = omega * distance
+    slope = omega * distance - velocity
+    decay = math.exp(-omega * dt)
+    return target - (distance + slope * dt) * decay, (velocity + omega * slope * dt) * decay
+
+
 def lerp(a, b, t):
     return a + (b - a) * t
 
 
 # ------------------------------------------------------------------ 帧时钟
+_preferred = None          # (屏幕名, 刷新率)：画布所在的那块屏
+
+
+def prefer_screen(screen=None):
+    """让帧时钟按这块屏的刷新率走（双屏 165 + 240 时不能取最大值，否则 165 屏上会打拍子、一顿一顿）。"""
+    global _preferred
+    if screen is None:
+        if _preferred is not None:
+            _preferred = None
+            if _ticker is not None:
+                _ticker.retune()
+        return
+    try:
+        name, hz = screen.name(), float(screen.refreshRate() or 0)
+    except Exception:
+        return
+    if not name or hz < 24:
+        return
+    hz = max(30.0, min(hz, 500.0))
+    if _preferred != (name, hz):
+        _preferred = (name, hz)
+        if _ticker is not None:
+            _ticker.retune()
+
+
 def refresh_hz() -> float:
+    if _preferred is not None:
+        name, hz = _preferred
+        try:
+            for s in QGuiApplication.screens():
+                if s.name() == name:
+                    cur = float(s.refreshRate() or 0)
+                    return max(30.0, min(cur if cur >= 24 else hz, 500.0))
+        except Exception:
+            pass
+        prefer_screen(None)
     hz = 60.0
     try:
         for s in QGuiApplication.screens():
@@ -140,13 +188,30 @@ class Ticker(QObject):
         self._timer.timeout.connect(self._tick)
         self._subs: dict = {}
         self._last = 0.0
+        self._frame_ms = 16
+        self._swap_timeout = 24
 
     def add(self, key, fn):
         self._subs[key] = fn
         if not self._timer.isActive():
-            self._timer.setInterval(max(1, int(1000.0 / refresh_hz())))
+            # 每轮动画只枚举一次屏幕，交换帧时只重置兜底定时器。
+            hz = refresh_hz()
+            self._swap_timeout = max(2, round(1500.0 / hz))
+            self._frame_ms = max(1, round(1000.0 / hz))
+            self._timer.setInterval(self._frame_ms)
             self._last = time.perf_counter()
             self._timer.start()
+
+    def retune(self):
+        """画布换到了另一块刷新率不同的屏：更新兜底定时器的节拍（不打断正在走的动画）。"""
+        if not self._subs:
+            return
+        old = self._frame_ms
+        hz = refresh_hz()
+        self._swap_timeout = max(2, round(1500.0 / hz))
+        self._frame_ms = max(1, round(1000.0 / hz))
+        if self._timer.isActive() and self._timer.interval() == old:
+            self._timer.setInterval(self._frame_ms)
 
     def on_swap(self):
         """GPU 视口每交换一帧调用一次（QOpenGLWidget.frameSwapped）：动画就在这时前进一步，
@@ -157,9 +222,9 @@ class Ticker(QObject):
             return
         now = time.perf_counter()
         if now - self._last >= 0.0015:
-            self._tick()
+            self._advance(now)
         if self._subs:
-            self._timer.start(max(2, int(1500.0 / refresh_hz())))
+            self._timer.start(self._swap_timeout)
 
     def remove(self, key):
         self._subs.pop(key, None)
@@ -170,7 +235,14 @@ class Ticker(QObject):
         return key in self._subs
 
     def _tick(self):
-        now = time.perf_counter()
+        # 交换中断后恢复正常帧率，避免一直以 1.5 帧为间隔运行。
+        if not self._subs:
+            return
+        if self._timer.interval() != self._frame_ms:
+            self._timer.setInterval(self._frame_ms)
+        self._advance(time.perf_counter())
+
+    def _advance(self, now):
         dt = min(0.05, max(0.0, now - self._last))    # 卡了一下（拖窗口、断点）也别一步跳太远
         self._last = now
         for key, fn in list(self._subs.items()):

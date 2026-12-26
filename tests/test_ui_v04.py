@@ -128,6 +128,75 @@ def test_canvas_start_buttons_open_the_right_selector(app, monkeypatch):
 
 
 # ---------------------------------------------------------------- 输入框：预设、读图、撤销、位置
+def test_composer_action_tracks_enter_and_retains_accessible_labels(app):
+    c = app.canvas
+    comp = c.composer
+    for button in (comp.b_read, comp.b_stop, c.lightbox.b_fit, c.lightbox.b_prev, c.lightbox.b_next):
+        _assert_accessible(button)
+        assert button.toolButtonStyle() == Qt.ToolButtonIconOnly
+    assert (c.lightbox.b_prev.icon_name, c.lightbox.b_next.icon_name) == ("previous", "next")
+    send = comp.b_send
+    for state, label, glyph in (({}, "发送", "send"), ({"on": True}, "排队", "queue"),
+                                ({"waiting": True}, "排队", "queue"), ({"queued": True}, "保存", "check"),
+                                ({}, "发送", "send")):
+        comp.set_running(**{"on": False, **state})
+        assert send.accessibleName() == send.text() == label
+        assert send.icon_name == glyph and label in send.toolTip()
+        if glyph == "send":
+            assert send.toolButtonStyle() == Qt.ToolButtonIconOnly and send.width() == send.height()
+        else:
+            assert send.toolButtonStyle() == Qt.ToolButtonTextBesideIcon and send.width() > send.height()
+
+
+def test_canvas_hint_fits_content_and_disappears(app):
+    _done_node(app)
+    c = app.canvas
+    c.setGeometry(0, 0, 640, 480)
+    c.flash("已整理")
+    short = c.hint.size()
+    assert c.hint.isVisible() and short.width() < c.width() // 2
+    c.flash("请检查终端里的确认提示。" * 8)
+    assert c.hint.height() > short.height()
+    assert c.rect().contains(c.hint.geometry())
+    c._clear_flash()
+    assert c.hint.isHidden()
+
+
+def test_paste_from_canvas_grows_composer_and_keeps_short_prompts_compact(app):
+    n = _done_node(app)
+    c = app.canvas
+    c.setGeometry(0, 0, 1100, 750)
+    c.select(n.id)
+    edit = c.composer.edit
+    initial = edit.height()
+    c.view.setFocus()
+    assert wait_until(c.view.hasFocus)
+    source = "\\[\nn = 12\\log_2\\left(\\frac{880}{440}\\right)\n\\]"
+    QApplication.clipboard().setText(source)
+    QTest.keyClick(QApplication.focusWidget(), Qt.Key_V, Qt.ControlModifier)
+    assert edit.hasFocus() and edit.toPlainText() == source
+    assert wait_until(lambda: edit.height() > initial and edit.verticalScrollBar().maximum() == 0)
+    assert c.rect().contains(c.composer.geometry()) and n.meta["compose"] == source
+    edit.setPlainText("long prompt " * 300)
+    assert wait_until(lambda: edit.verticalScrollBar().maximum() > 0)
+    assert edit.height() <= c.height() // 4
+    edit.clear()
+    assert wait_until(lambda: edit.height() == initial)
+    c.view.setFocus()
+    QTest.keyClick(c.view.viewport(), Qt.Key_V, Qt.AltModifier)
+    assert edit.toPlainText() == ""
+
+
+def test_draft_state_and_image_action_do_not_overlap(app):
+    app.canvas.show_canvas()
+    n = _draft_with_image(app)
+    it = app.canvas.items[n.id]
+    app.canvas.grab()
+    assert it.show_actions() and "read" in it.actions()
+    assert not it._corner_rect.isEmpty()
+    assert not it._corner_rect.intersects(it._actions_group())
+
+
 def test_presets_full_text_wrap_and_alt_number_sends(app):
     from sdd.store import DONE
     c = app.canvas
@@ -333,6 +402,38 @@ def test_normal_screen_drop_keeps_zoom_and_frames(app):
     assert c.view.transform().m11() == 1.0
 
 
+def test_sending_a_followup_reveals_the_new_branch_once(app):
+    c = app.canvas
+    root = _done_node(app)
+    c.setGeometry(0, 0, 900, 620)
+    c.select(root.id)
+    c.center_on(root.id)
+    QApplication.processEvents()
+    original = c.view.viewportTransform()
+    c.composer.edit.setPlainText("第二问")
+    QTest.keyClick(c.composer.edit, Qt.Key_Return)
+    child = app.store.nodes[c.selected_id]
+    assert child.parent == root.id
+    assert QRectF(c.view.viewport().rect()).contains(c._node_view_rect(c.items[child.id]))
+    assert c.view.viewportTransform() != original
+    camera = c.view.viewportTransform()
+    assert wait_until(lambda: child.status == "done")
+    assert c.view.viewportTransform() == camera
+    assert c.composer.edit.hasFocus()
+
+
+def test_reposition_keeps_composer_icon_and_context_selection(app):
+    c = app.canvas
+    root = _done_node(app)
+    c.select(root.id)
+    label = c.composer.label
+    label.setSelection(0, 2)
+    before = c.composer.ctx_icon.pixmap().cacheKey()
+    c.reposition_overlays()
+    assert c.composer.ctx_icon.pixmap().cacheKey() == before
+    assert len(label.text()) >= 2 and label.selectedText() == label.text()[:2]      # 可见文字只有提问本身
+
+
 def test_question_entry_tab_navigation_and_shift_enter(app):
     c = app.canvas
     d = _compact_draft(app, 640, 420)
@@ -463,6 +564,12 @@ def test_drop_hint_names_the_consequence(app):
     c.grab().save(os.path.join(ART, "v04_canvas_drop.png"))
     c.move_carry(QPointF(5000, 5000))
     assert not c.items[root.id].drop_hint and "放下 = 新话题" in c.hint.text()
+    c._set_mode(root, "dot")
+    dot = c.items[root.id]
+    c.move_carry(dot.hub())
+    assert dot.drop_hint and dot.boundingRect().contains(dot._drop_box())
+    assert dot.shape().contains(dot._drop_box().center())
+    assert not dot.shape().contains(dot._drop_box().topRight() + QPointF(10, 12))
     c.drop_carry(QPointF(5000, 5000))
     d = app.store.nodes[c.selected_id]
     capture(app, img.copy(0, 0, 200, 80))
@@ -497,10 +604,11 @@ def test_gloss_toolbar_freeze_follow_segmented(app):
     assert ov.live and tb.b_live.isChecked() and not tb.b_freeze.isChecked()
     QTest.mouseClick(tb.b_freeze, Qt.LeftButton)
     assert not ov.live and tb.b_freeze.isChecked()
-    # 阈值两端写明方向
+    # 全部是图标：工具条上没有说明文字；阈值方向和划出的个数在滑块提示里
     from PySide6.QtWidgets import QLabel
-    texts = [l.text() for l in tb.findChildren(QLabel)]
-    assert "划多" in texts and "划少" in texts and "困惑阈值" in tb.slider.toolTip()
+    assert not [l.text() for l in tb.findChildren(QLabel) if l.text()]
+    assert all(not b.text() or b.toolButtonStyle() == Qt.ToolButtonIconOnly for b in _buttons(tb))
+    assert "困惑阈值" in tb.slider.toolTip() and "划更多" in tb.slider.toolTip()
     assert tb.slider.accessibleName() == "困惑阈值"
     ov.close()
 
@@ -513,8 +621,9 @@ def test_selective_pin_state_history_and_read_again(app):
     assert wait_until(lambda: bool(t.detail))
     n0 = len(app.store.nodes)
     QTest.mouseClick(ov.popup.b_pin, Qt.LeftButton)
-    # 后果就地可见：弹窗不关，按钮变成按下态"已钉 · 去画布"，词旁出现图钉
-    assert ov.popup.isVisible() and ov.popup.b_pin.isChecked() and "已钉" in ov.popup.b_pin.text()
+    # 后果就地可见：弹窗不关，图钉变成按下态（提示 / 无障碍名是"已钉 · 去画布"），词旁出现图钉
+    assert ov.popup.isVisible() and ov.popup.b_pin.isChecked() and "已钉" in ov.popup.b_pin.accessibleName()
+    assert "已钉" in ov.popup.b_pin.toolTip()
     assert len(app.store.nodes) == n0 + 1
     assert app.store.pinned_texts(ov.capture_id) == {"backpressure"}
     ov.grab().save(os.path.join(ART, "v04_gloss_pinned.png"))
@@ -552,7 +661,7 @@ def test_selective_pin_state_history_and_read_again(app):
     ov2.open_term(t_again)
     assert ov2.popup.b_pin.isChecked()
     assert ov2.popup.detail.height() > 120          # 第一次打开就按真实宽度排版，解释不被挤成一条缝
-    assert ov2.popup.b_pin.width() >= ov2.popup.b_pin.sizeHint().width()   # "已钉 · 去画布"不被截断
+    assert ov2.popup.b_pin.width() == ov2.popup.b_pin.height()              # 纯图标：已钉也不会撑宽
     ov2.grab().save(os.path.join(ART, "v04_gloss_viewer.png"))
     # 已钉 → 再点按钮 = 去画布上的那个节点
     QTest.mouseClick(ov2.popup.b_pin, Qt.LeftButton)
@@ -577,7 +686,7 @@ def test_record_bar_icons(app):
     bar = ControlBar(QRect(40, 40, 320, 200), QRect(0, 0, 1280, 800), "Ctrl+Alt+R", 120)
     _assert_accessible(bar.b_done)
     _assert_accessible(bar.b_cancel)
-    assert bar.b_done.text() == "完成" and "Ctrl+Alt+R" in bar.b_done.toolTip()
+    assert bar.b_done.toolButtonStyle() == Qt.ToolButtonIconOnly and "Ctrl+Alt+R" in bar.b_done.toolTip()
     w0 = bar.width()
     bar.set_elapsed(0.6)                    # 闪烁不改变控件可见性，控制条不抖
     bar.set_elapsed(1.1)

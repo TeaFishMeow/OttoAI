@@ -206,6 +206,27 @@ def test_mode_change_morphs_the_frame(app, motion_on):
     assert it.morph_rect() is None
 
 
+def test_growing_card_keeps_its_toolbar_and_hub(app, motion_on):
+    from PySide6.QtCore import QSize
+    from PySide6.QtGui import QImage, QPainter
+    from sdd.canvas import HUB_Y
+
+    c = _canvas(app, 1)
+    it = next(iter(c.items.values()))
+    c.select(it.node.id, frame=False)
+    assert wait_until(lambda: it._morph is None, 2)
+    it.start_morph(QSize(it._size.width(), it._size.height() - 20))
+    bounds = it.boundingRect().toAlignedRect()
+    image = QImage(bounds.size(), QImage.Format_ARGB32_Premultiplied)
+    image.fill(Qt.transparent)
+    with QPainter(image) as painter:
+        painter.translate(-bounds.topLeft())
+        it.paint(painter, None)
+    toolbar = it._actions_group().center().toPoint() - QPoint(0, 8)
+    assert image.pixelColor(toolbar - bounds.topLeft()).alpha() > 150
+    assert image.pixelColor(QPoint(-2, HUB_Y) - bounds.topLeft()).alpha() > 150
+
+
 def test_hover_lifts_smoothly(app, motion_on):
     c = _canvas(app, 1)
     it = list(c.items.values())[0]
@@ -240,6 +261,46 @@ def test_tidy_moves_glide(app, motion_on):
     assert it.pos().x() < a.x() + 400                            # 画面在路上
     c.finish_moves()
     assert it.pos().x() == a.x() + 400
+
+
+def test_new_move_continues_from_where_the_last_one_is(app, motion_on):
+    """连着点开节点：邻居从画面上的当前位置转向新终点，不先跳到上一段的终点；两段的收尾都会执行。"""
+    c = _canvas(app, 4)
+    one, two = list(c.items.values())[-2:]
+    a1, a2 = QPointF(one.pos()), QPointF(two.pos())
+    done = []
+    c._move_to({one.node.id: (a1.x() + 400, a1.y()), two.node.id: (a2.x() + 200, a2.y())},
+               done=lambda: done.append("first"))
+    c._move_anim.step(0.5)
+    mid = QPointF(one.pos())
+    assert mid.x() == pytest.approx(a1.x() + 200)
+    c._move_to({one.node.id: (a1.x() - 100, a1.y())}, done=lambda: done.append("second"))
+    c._move_anim.step(0.0)
+    assert one.pos().x() == pytest.approx(mid.x())                # 没有跳
+    assert done == []
+    c.finish_moves()
+    assert one.pos().x() == a1.x() - 100
+    assert two.pos().x() == a2.x() + 200                          # 上一段里的另一个节点也走到了终点
+    assert done == ["first", "second"]
+
+
+def test_repeated_retarget_finishes_in_order_and_can_start_another_move(app, motion_on):
+    c = _canvas(app, 2)
+    one, two = list(c.items.values())
+    a, b = one.pos(), two.pos()
+    completed = []
+    c._move_to({two.node.id: (b.x() + 20, b.y())})
+    for i in range(1100):
+        target = {one.node.id: (a.x() + i + 1, a.y())}
+        c._move_to(target, done=lambda i=i: completed.append(i))
+        assert two.node.id not in target
+    c._move_to({}, done=lambda: c._move_to({one.node.id: (a.x(), a.y())}))
+    c.finish_moves()
+    assert completed == list(range(1100))
+    assert one.pos() == a + QPointF(1100, 0)
+    assert two.pos() == b + QPointF(20, 0)
+    c.finish_moves()
+    assert one.pos() == a
 
 
 def test_lightbox_transition_runs_on_the_motion_clock(app, motion_on):

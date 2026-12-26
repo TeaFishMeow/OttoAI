@@ -10,6 +10,7 @@ Windows 0.5.2/0.5.3 现场回执里的每一种情况，这里都用真实 tmux 
 import json
 import os
 import shutil
+import threading
 import time
 import uuid
 
@@ -32,6 +33,279 @@ def ask_in_terminal(ses, agent, q):
 
 def chain(app, ses):
     return app.store.session_chain(ses.id)[1:]
+
+
+def test_visible_canvas_follows_verified_file_without_polling(app, home, monkeypatch):
+    from sdd import sessions
+    from sdd.store import AgentSession, DONE, DRAFT, PENDING
+    mgr = app.sessions
+    tid = str(uuid.uuid4())
+    path = home / (tid + ".jsonl")
+    path.write_text("", encoding="utf-8")
+    ses = AgentSession("observed", "psmux", "local", "claude", transcript_id=tid, aligned=tid)
+    head = app.store.add_session(ses)
+    calls = []
+
+    def check(mux, vals):
+        calls.append(vals)
+        return {"state": "idle", "detail": "", "turns": [], "rec": [],
+                "record_observed": (tid, str(path), sessions._record_stamp(path))}
+
+    def append(row):
+        with path.open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps(row) + "\n")
+
+    monkeypatch.setattr(sessions, "check_session", check)
+    mgr._timer.setInterval(60000)
+    app.canvas.show_canvas()
+    assert wait_until(lambda: mgr._record_files.files())
+    assert len(calls) == 1
+    draft = app.store.add_node(head.id, "稍后发", status=DRAFT, session_id=ses.id)
+    draft.meta["queue"] = {"at": time.time()}
+    monkeypatch.setattr(mgr, "_dispatch", lambda *_: pytest.fail("文件变化不能触发自动发送"))
+    append({"type": "user", "message": {"content": "直接提问"}})
+    assert wait_until(lambda: len(chain(app, ses)) == 2, 3)
+    n, q = chain(app, ses)
+    assert n.prompt == "直接提问" and n.status == PENDING and q is draft and q.parent == n.id
+    append({"type": "assistant", "message": {"id": "a", "content": [{"type": "text", "text": "还在处理"}]}})
+    append({"type": "assistant", "message": {"id": "b", "stop_reason": "end_turn",
+                                              "content": [{"type": "text", "text": "最后的结果"}]}})
+    assert wait_until(lambda: n.status == DONE, 3)
+    assert n.answer == "最后的结果" and len(calls) == 1 and n.id in app.canvas.items
+    mgr.active = False
+    assert not mgr._record_files.files() and not mgr._read_timer.isActive()
+    mgr.active = True
+    assert mgr._record_files.files()
+    app.store.remove_session(ses.id)
+    assert not mgr._record_files.files() and ses.id not in mgr._observed_records
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows 持续打开的 Codex 写句柄")
+def test_codex_append_without_modified_time_or_file_notification(app, home):
+    from sdd import sessions
+    from sdd.store import AgentSession, PENDING
+    mgr = app.sessions
+    mgr._timer.setInterval(60000)
+    mgr.active = True
+    mgr._record_files.blockSignals(True)
+    bindings = []
+    for i in range(2):
+        tid = str(uuid.uuid4())
+        path = home / (tid + ".jsonl")
+        path.write_text("", encoding="utf-8")
+        ses = AgentSession(str(i), "psmux", str(i), "codex", transcript_id=tid, aligned=tid)
+        app.store.add_session(ses)
+        mgr._observe(ses, (tid, str(path), sessions._record_stamp(path)))
+        bindings.append((ses, path))
+        if i == 0:
+            shared = mgr._size_task
+    assert shared is not None and mgr._size_task is shared
+    assert wait_until(lambda: not mgr._read_timer.isActive() and not mgr._record_reads)
+    ses, path = bindings[0]
+    old = path.stat()
+    with path.open("a", encoding="utf-8") as stream:
+        event = {"type": "user_message", "message": "从终端发送"}
+        stream.write(json.dumps({"type": "event_msg", "payload": event}) + "\n")
+        stream.flush()
+        os.utime(path, ns=(old.st_atime_ns, old.st_mtime_ns))
+        assert wait_until(lambda: chain(app, ses), 3)
+        n, = chain(app, ses)
+        assert (n.prompt, n.status) == ("从终端发送", PENDING)
+    assert not chain(app, bindings[1][0])
+    app.store.remove_session(bindings[0][0].id)
+    assert mgr._size_task is shared
+    mgr.active = False
+    assert shared.cancelled and mgr._size_task is None and not mgr._size_paths
+
+
+def test_append_while_full_check_returns_old_snapshot(app, home, monkeypatch):
+    """核对读到旧版本后，最终回答到达。即使没有下一轮核对也要收回。"""
+    from sdd import sessions
+    from sdd.store import AgentSession, DONE
+    mgr = app.sessions
+    tid = str(uuid.uuid4())
+    path = home / (tid + ".jsonl")
+    path.write_text("", encoding="utf-8")
+    ses = AgentSession("check", "psmux", "local", "codex", transcript_id=tid, aligned=tid)
+    app.store.add_session(ses)
+    mgr.active = True
+    mgr._timer.setInterval(60000)
+    previous = tid, str(path), sessions._record_stamp(path)
+    mgr._observe(ses, previous)
+    started, release = threading.Event(), threading.Event()
+
+    def slow_check(*_):
+        started.set()
+        assert release.wait(5)
+        return {"state": "idle", "detail": "", "turns": [], "rec": [], "record_observed": previous}
+
+    monkeypatch.setattr(sessions, "check_session", slow_check)
+    mgr.check(ses.id)
+    try:
+        assert wait_until(started.is_set)
+        with path.open("a", encoding="utf-8") as stream:
+            for event in ({"type": "user_message", "message": "终端追加"},
+                          {"type": "task_complete", "last_agent_message": "已完成"}):
+                stream.write(json.dumps({"type": "event_msg", "payload": event}) + "\n")
+        mgr._record_written(str(path))
+        QTest.qWait(250)
+        assert not chain(app, ses)
+    finally:
+        release.set()
+    assert wait_until(lambda: len(chain(app, ses)) == 1, 3)
+    n, = chain(app, ses)
+    assert (n.prompt, n.status, n.answer) == ("终端追加", DONE, "已完成")
+    mgr.active = False
+    assert mgr._size_task is None
+
+
+def test_slow_read_cannot_cross_bindings(app, home, monkeypatch):
+    from sdd import sessions, transcripts
+    from sdd.store import AgentSession
+    mgr = app.sessions
+    tid = str(uuid.uuid4())
+    path = home / (tid + ".jsonl")
+    path.write_text("", encoding="utf-8")
+    ses = AgentSession("switch", "psmux", "local", "claude", transcript_id=tid, aligned=tid)
+    app.store.add_session(ses)
+    mgr.active = True
+    mgr._timer.setInterval(60000)
+    mgr._observe(ses, (tid, str(path), sessions._record_stamp(path)))
+    started, release = threading.Event(), threading.Event()
+    load = transcripts.load
+
+    def slow_read(*args):
+        rec = load(*args)
+        started.set()
+        assert release.wait(5)
+        return rec
+
+    monkeypatch.setattr(transcripts, "load", slow_read)
+    with path.open("a", encoding="utf-8") as stream:
+        stream.write(json.dumps({"type": "user", "message": {"content": "旧会话"}}) + "\n")
+    mgr._record_written(str(path))
+    try:
+        assert wait_until(started.is_set)
+        ses.transcript_id = str(uuid.uuid4())
+        mgr._watch_records()
+    finally:
+        release.set()
+    assert wait_until(lambda: not mgr._record_reads)
+    QTest.qWait(200)
+    assert not chain(app, ses) and not mgr._record_files.files()
+
+
+def test_bound_history_can_be_loaded_twice_with_closed_terminal(app, monkeypatch):
+    from sdd import sessions
+    from sdd.store import AgentSession, DONE
+    from sdd.transcripts import HTurn, Transcript
+    mgr = app.sessions
+    ses = AgentSession("old", "psmux", "closed", "codex", transcript_id="tid", aligned="tid", tindex=3)
+    head = app.store.add_session(ses)
+    n = app.store.add_node(head.id, "继续", session_id=ses.id, status=DONE, answer="第 4 轮")
+    n.meta.update(tid="tid", tindex=3)
+    rec = Transcript("codex", "record.jsonl", "tid", turns=[
+        HTurn("继续", f"第 {i + 1} 轮", ts=100 + i, complete=True) for i in range(4)])
+    monkeypatch.setattr(sessions, "record_of", lambda *_: rec)
+    monkeypatch.setattr(sessions, "resolve", lambda *_: pytest.fail("不需要读取已关闭的终端"))
+    for start, count in ((1, 3), (0, 1)):
+        results, errors, added = [], [], []
+        mgr.history_for(ses.id, results.append, errors.append)
+        assert wait_until(lambda: results or errors) and not errors
+        assert len(results[0]["rows"]) == count
+        mgr.import_history(ses.id, start, added.extend, errors.append, results[0])
+        assert wait_until(lambda: added or errors) and not errors
+    history = chain(app, ses)
+    assert [node.meta["tindex"] for node in history] == list(range(4))
+    assert [node.created for node in history[:-1]] == [100, 101, 102]
+    assert [node.answer for node in history] == [t.answer for t in rec.turns]
+
+
+def test_realign_inflight_terminal_turn_before_an_identical_followup(app):
+    from sdd.store import AgentSession, DONE, PENDING
+    mgr = app.sessions
+    ses = AgentSession("legacy", "psmux", "local", "codex", transcript_id="new")
+    head = app.store.add_session(ses)
+    live = app.store.add_node(head.id, "继续", status=PENDING, origin="terminal", session_id=ses.id)
+    live.meta.update(live=True, started=100.25, waiting="busy", delivered=True)
+    mgr.set_live(live.id, {"n": 1, "steps": [("say", "处理中")]})
+    rows = [("继续", "继续", "上一轮", True, 100.25, None),
+            ("继续", "继续", "下一轮", True, 123.50, None)]
+    mgr._reconcile(ses, [], "idle", rows)
+    mgr._reconcile(ses, [], "idle", rows)
+    first, second = chain(app, ses)
+    assert first is live and first.status == DONE and first.answer == "上一轮"
+    assert live.id not in mgr.live and not live.meta.get("live") and not live.meta.get("waiting")
+    assert second.parent == live.id and second.answer == "下一轮"
+    assert (first.meta["tindex"], second.meta["tindex"], ses.tindex) == (0, 1, 1)
+
+
+def test_catch_up_keeps_queue_and_live_turn_in_order(app, monkeypatch):
+    from sdd.store import AgentSession, DONE, DRAFT, PENDING
+    store, mgr = app.store, app.sessions
+    ses = AgentSession("s", "psmux", "qa", "codex", transcript_id="tid", aligned="tid")
+    head = store.add_session(ses)
+    fork = store.add_node(head.id, "小问题", status=DONE, origin="fork")
+    queued = store.add_node(head.id, "排队", status=DRAFT, session_id=ses.id)
+    queued.meta.update(queue={"at": 1}, compose="修改中", home=[queued.x, queued.y])
+    uses = []
+    original = store.session_chain
+
+    def tracked(sid):
+        uses.append(sid)
+        return original(sid)
+
+    monkeypatch.setattr(store, "session_chain", tracked)
+    rows = [(str(i), "继续", str(i), True, i, None) for i in range(200)]
+    rows.append(("k", "正在问", "", False, 205, None))
+    assert mgr._reconcile(ses, [], "busy", rows) == 201
+    assert len(uses) < 20     # 同一批记录只遍历几次会话链
+    nodes = chain(app, ses)
+    live = nodes[-2]
+    assert [n.meta["tindex"] for n in nodes[:-1]] == list(range(201))
+    assert live.status == PENDING and live.meta["live"] and live.prompt == "正在问"
+    assert nodes[-1] is queued and queued.parent == live.id and queued.meta["compose"] == "修改中"
+    assert queued.x == queued.meta["home"][0] and queued.x > live.x
+    assert nodes[0].y > fork.y and fork.parent == head.id
+    rows[-1] = ("k", "正在问", "最后的结果", True, 205, None)
+    assert mgr._reconcile(ses, [], "idle", rows) == 1
+    assert mgr._reconcile(ses, [], "idle", rows) == 0
+    assert live.status == DONE and live.answer == "最后的结果" and not live.meta.get("live")
+    assert store.queue_of(ses.id) == [queued]
+
+
+def test_deleted_turn_does_not_hide_a_later_identical_prompt(app, home):
+    from sdd.store import AgentSession, Store
+    store, mgr = app.store, app.sessions
+    ses = AgentSession("s", "psmux", "qa", "claude", transcript_id="tid", aligned="tid")
+    store.add_session(ses)
+    rows = [("继续", "继续", "第一次", True), ("继续", "继续", "", False)]
+    assert mgr._reconcile(ses, [], "busy", rows) == 2
+    app.canvas.delete_node(chain(app, ses)[1].id)
+    store.save()
+    assert Store(str(home)).sessions["s"].skip_record(1, "继续")
+    rows[1] = ("继续", "继续", "已删除", True)
+    rows.append(("继续", "继续", "第三次", True))
+    assert mgr._reconcile(ses, [], "idle", rows) == 1
+    assert [n.answer for n in chain(app, ses)] == ["第一次", "第三次"]
+    ses.aligned = ""
+    assert mgr._reconcile(ses, [], "idle", rows) == 0
+    assert [n.answer for n in chain(app, ses)] == ["第一次", "第三次"]
+
+
+def test_catch_up_adopts_echoed_draft_between_terminal_questions(app):
+    from sdd.store import AgentSession, DRAFT
+    store, mgr = app.store, app.sessions
+    ses = AgentSession("s", "psmux", "qa", "codex", transcript_id="tid", aligned="tid")
+    head = store.add_session(ses)
+    draft = store.add_node(head.id, "画布", ["img"], DRAFT, session_id=ses.id)
+    draft.meta.update(sent_at=11.5, sent_prompt="画布", sent="画布")
+    rows = [(q, q, "答" + q, True, 12 + i) for i, q in enumerate(["终端甲", "画布", "终端乙"])]
+    assert mgr._reconcile(ses, [], "idle", rows) == 3
+    nodes = chain(app, ses)
+    assert [n.prompt for n in nodes] == ["终端甲", "画布", "终端乙"]
+    assert nodes[1] is draft and draft.answer == "答画布" and draft.attachments[0].capture_id == "img"
+    assert [n.meta["tindex"] for n in nodes] == [0, 1, 2]
 
 
 # ---------------------------------------------------------------- 纯函数

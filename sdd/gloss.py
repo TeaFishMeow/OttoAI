@@ -10,15 +10,16 @@
 """
 from __future__ import annotations
 
-from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QCursor, QFont, QImage, QPainter, QPen, QPixmap, QRegion
-from PySide6.QtWidgets import (QButtonGroup, QHBoxLayout, QLabel, QPushButton, QSlider, QTextBrowser, QVBoxLayout,
-                               QWidget)
+from dataclasses import dataclass
+
+from PySide6.QtCore import QObject, QPoint, QPointF, QRect, QRectF, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QImage, QPainter, QPen, QPixmap, QRegion, QTextCursor
+from PySide6.QtWidgets import QButtonGroup, QHBoxLayout, QLabel, QSlider, QTextBrowser, QVBoxLayout, QWidget
 
 from . import layout, ocr, theme
 from .icons import IconButton, draw_icon
-from .qtutil import ACCENT, PANEL_CSS, UNDERLINE, image_png, Task, run_task, screen_at_cursor
-from .store import Term, new_id
+from .qtutil import Task, crop_logical, grab_screen, image_png, run_task, screen_at_cursor
+from .store import DONE, Term, new_id
 from .winhooks import exclude_from_capture, force_foreground
 
 
@@ -40,20 +41,22 @@ def analyze(store, client, settings, capture_id, gloss, on_done, on_fail):
 
     def done(res):
         lines, items = res
-        gloss.terms = [Term(new_id("t"), it["text"], [round(v, 1) for v in it["rect"]], it["confusion"],
-                            it.get("brief", ""), store.explain_cache.get(it["text"].lower(), ""))
-                       for it in items]
+        gloss.terms = []
+        for it in items:
+            brief = it.get("brief", "")
+            key = store.explanation_key(capture_id, it["text"], brief)
+            gloss.terms.append(Term(new_id("t"), it["text"], [round(v, 1) for v in it["rect"]],
+                                    it["confusion"], brief, store.explain_cache.get(key, "")))
         gloss.status = "done"
         gloss.error = ""
         gloss._ocr_text = ocr.lines_text(lines)
         store.changed("gloss", gloss)
-        store.save()
         on_done(gloss)
 
     def fail(msg):
         gloss.status = "error"
         gloss.error = msg
-        store.save()
+        store.changed("gloss", gloss)
         on_fail(msg)
 
     return run_task(work, done, fail, with_cancel=True)
@@ -67,6 +70,95 @@ def cancel_analysis(store, task, gloss, reason: str):
         gloss.status = "cancelled"
         gloss.error = reason
         store.changed("gloss", gloss)
+
+
+@dataclass
+class _Explanation:
+    task: Task
+    parts: list[str]
+    capture_id: str
+    term: Term
+
+
+class Explanations(QObject):
+    """钉到画布的词可以在关闭读屏后继续生成。重新打开历史时接着显示同一个任务。"""
+    progress = Signal(str)
+    finished = Signal(str, str)
+
+    def __init__(self, app):
+        super().__init__(app)
+        self.app = app
+        self.store = app.store
+        self.pending: dict[str, _Explanation] = {}
+
+    def cancel(self, *, keep_pinned=False):
+        for key, job in list(self.pending.items()):
+            if keep_pinned and self.store.pinned_node(job.capture_id, job.term.text, job.term.brief):
+                continue
+            job.task.cancel()
+            del self.pending[key]
+
+    def request(self, gloss, term) -> str:
+        cid = gloss.capture_id
+        key = self.store.explanation_key(cid, term.text, term.brief)
+        cached = self.store.explain_cache.get(key)
+        if cached:
+            term.detail = cached
+            return cached
+        if key in self.pending:
+            return "".join(self.pending[key].parts)
+        ctx = getattr(gloss, "_ocr_text", "") or "、".join(x.text for x in gloss.terms)
+        if term.brief:
+            ctx = f"所选词的简释：{term.brief}\n{ctx}"
+        client = self.app.client()
+        profile = self.app.settings.profile
+        parts = []
+
+        def work(progress, cancel):
+            return client.explain(term.text, self.store.capture_png(cid), ctx, profile, progress, cancel=cancel)
+
+        def delta(s):
+            parts.append(s)
+            self.progress.emit(key)
+
+        def done(text):
+            del self.pending[key]
+            self.store.explain_cache[key] = text
+            for g in self.store.glosses.values():
+                if g.capture_id == cid:
+                    for t in g.terms:
+                        if self.store.explanation_key(cid, t.text, t.brief) == key:
+                            t.detail = text
+            self.store.changed("gloss", gloss)
+            node = self.store.pinned_node(cid, term.text, term.brief)
+            # 点「钉」或「追问」时可能只有简释。用户后来改过的回答不能被覆盖。
+            if node and node.status == DONE and node.answer == term.brief:
+                node.answer = text
+                self.store.changed("node", node)
+                self.app.canvas._mark_dirty(node.id)
+            self.app.canvas.request_save()
+            self.finished.emit(key, text)
+
+        def fail(msg):
+            del self.pending[key]
+            self.finished.emit(key, "**生成失败**：" + msg)
+
+        task = run_task(work, done, fail, delta, with_cancel=True)
+        self.pending[key] = _Explanation(task, parts, cid, term)
+        return ""
+
+
+class _TermBrowser(QTextBrowser):
+    def createMimeDataFromSelection(self):
+        # Ctrl+C、右键菜单和拖放共用这个入口。公式复制为原始 LaTeX。
+        from .mathtex import selection_text
+        # 保留 Qt 创建和管理的对象。先读取文本，触发 QTextEdit 的延迟序列化。
+        data = super().createMimeDataFromSelection()
+        text = selection_text(self.textCursor())
+        if data.text() != text:
+            data.clear()
+            data.setText(text)
+        return data
 
 
 class TermPopup(QWidget):
@@ -91,6 +183,8 @@ class TermPopup(QWidget):
         head = QHBoxLayout()
         head.setSpacing(6)
         self.title = QLabel()
+        self.title.setTextFormat(Qt.PlainText)
+        self.title.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self.title.setObjectName("sdd-term-title")
         self.title.setStyleSheet(f"font-size:16px; font-weight:bold; color:{theme.INK_HEX};"
                                  f" border-bottom: 2px solid {theme.GLOSS_HEX}; padding-bottom: 1px;")
@@ -102,6 +196,8 @@ class TermPopup(QWidget):
         head.addWidget(self.b_x, 0, Qt.AlignTop)
         lay.addLayout(head)
         self.brief = QLabel()
+        self.brief.setTextFormat(Qt.PlainText)
+        self.brief.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self.brief.setObjectName("sdd-term-brief")
         self.brief.setWordWrap(True)
         lay.addWidget(self.brief)
@@ -110,7 +206,7 @@ class TermPopup(QWidget):
         rule.setObjectName("sdd-term-rule")
         rule.setFixedHeight(1)
         lay.addWidget(rule)
-        self.detail = QTextBrowser()
+        self.detail = _TermBrowser()
         self.detail.setObjectName("sdd-term-detail")
         self.detail.setMinimumHeight(60)
         self.detail.setMaximumHeight(260)
@@ -119,25 +215,24 @@ class TermPopup(QWidget):
         lay.addWidget(self.detail)
         row = QHBoxLayout()
         row.setContentsMargins(0, 2, 4, 0)
-        self.b_pin = IconButton("sdd-term-pin", "pin", "钉到画布", "放到画布上成为问答节点；不钉只留在划线历史",
-                                "P", text="钉到画布", size=30, icon_px=16, checkable=True)
+        row.setSpacing(6)
+        self.b_pin = IconButton("sdd-term-pin", "pin", "钉到画布", "", "P", size=30, icon_px=16, checkable=True)
         self.b_pin.clicked.connect(lambda: self.pin.emit(self.term))
-        self.b_ask = IconButton("sdd-term-ask", "ask", "追问", "钉到画布，并在它下面接着问", "Enter",
-                                text="追问", primary=True, size=30, icon_px=16)
+        self.b_ask = IconButton("sdd-term-ask", "ask", "追问", "", "Enter", primary=True, size=30, icon_px=16)
         self.b_ask.clicked.connect(lambda: self.follow_up.emit(self.term))
-        row.addWidget(self.b_pin)
         row.addStretch(1)
+        row.addWidget(self.b_pin)
         row.addWidget(self.b_ask)
         lay.addLayout(row)
         self.term = None
 
     def set_pinned(self, pinned: bool):
-        """已钉：按钮保持按下态并改成"已钉 · 去画布"，再点就跳到那个节点，不会重复钉。"""
+        """已钉：图钉保持按下态（强调色），再点就跳到那个节点，不会重复钉。"""
+        from .icons import tooltip
         self.b_pin.setChecked(pinned)
-        self.b_pin.setText("已钉 · 去画布" if pinned else "钉到画布")
-        self.b_pin.setAccessibleName("已钉到画布，点击前往" if pinned else "钉到画布")
-        self.b_pin.setFixedWidth(self.b_pin.sizeHint().width() + 8)   # 文字变长时按钮跟着变宽，不被截成"已…布"
-        self.layout().activate()
+        name = "已钉 · 去画布" if pinned else "钉到画布"
+        self.b_pin.setAccessibleName(name)
+        self.b_pin.setToolTip(tooltip(name, "", "P"))
 
     def show_term(self, term, pos: QPoint, pinned=False, anchor: QRect = None, avoid=()):
         """pos：词的左下角（弹窗默认放在它下面）；anchor：词的矩形（下面放不下时翻到词上方）；
@@ -147,7 +242,7 @@ class TermPopup(QWidget):
         self.brief.setText(term.brief or "")
         self.brief.setVisible(bool(term.brief))
         self.set_pinned(pinned)
-        self.set_detail(term.detail or "生成解释中…")
+        self.set_detail(term.detail or "生成解释中…", reset=True)
         self.adjustSize()
         self._place(pos, anchor, avoid)
         self.show()
@@ -172,61 +267,81 @@ class TermPopup(QWidget):
             y = below if below + h <= p.height() - 8 else max(8, above)
         self.move(x, max(8, min(y, p.height() - h - 8)))
 
-    def set_detail(self, md):
+    def set_detail(self, md, *, reset=False):
         from PySide6.QtGui import QFontInfo
         from .mathtex import apply_markdown
         # 弹窗第一次显示前视口还没有宽度：按固定宽度算排版，否则高度会被算成一行（解释被挤成一条缝）
         lm = self.layout().contentsMargins()
         vw = self.width() - lm.left() - lm.right() - 2 * self.detail.frameWidth() - 14
         doc = self.detail.document()
+        cursor = self.detail.textCursor()
+        anchor, pos = (0, 0) if reset else (cursor.anchor(), cursor.position())
+        bar = self.detail.verticalScrollBar()
+        scroll = 0 if reset else bar.value()
+        at_end = not reset and bar.maximum() > 0 and scroll == bar.maximum() and anchor == pos
         doc.setDefaultFont(self.detail.font())
         apply_markdown(doc, md, QFontInfo(self.detail.font()).pixelSize(), theme.INK,
                        max(2.0, self.devicePixelRatioF()), max_w=max(120, vw) - 8)
+        # 最后一段的段后距是给"下一段"留的；它后面已经没有正文了，留着就是按钮上方空出的一截
+        from PySide6.QtGui import QTextCursor as _TC
+        tail = _TC(doc.lastBlock())
+        fmt = tail.blockFormat()
+        if fmt.bottomMargin() > 0:
+            fmt.setBottomMargin(0)
+            tail.setBlockFormat(fmt)
         self.detail.document().setTextWidth(max(120, vw))
-        doc_h = self.detail.document().size().height() + 16
+        doc_h = self.detail.document().size().height() + 6     # 文档高度已含边距：只留一点余量，正文下面不空一截
+        # 放得下就不要滚动条（否则视口窄 8px，正文多折一行，滚动条就真的"需要"了——短解释也顶着一根滚动条）
+        self.detail.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff if doc_h <= 260 else Qt.ScrollBarAsNeeded)
         self.detail.setFixedHeight(int(max(60, min(260, doc_h))))
         self.adjustSize()
+        last = doc.characterCount() - 1
+        cursor.setPosition(min(anchor, last))
+        cursor.setPosition(min(pos, last), QTextCursor.KeepAnchor)
+        self.detail.setTextCursor(cursor)
+        bar.setValue(bar.maximum() if at_end else scroll)
         p = self.parent()
         if self.isVisible() and p is not None and self.geometry().bottom() > p.height() - 8:
             self.move(self.x(), max(8, p.height() - self.height() - 8))   # 流式变高时不掉出屏幕
 
 
 class Toolbar(QWidget):
-    """划线工具条：[冻结|跟随] 分段开关 · 划多 ━●━ 划少 · 计数 · 历史 · 上画布 · 关闭。
-    冻结/跟随、阈值方向、上画布是容易误解的概念，保留文字；其余用图标。
-    "困惑阈值"这个名字只在提示和无障碍名里出现——滑块两端的"划多/划少"已经说清了它做什么。"""
+    """划线工具条：[冻结|跟随] · 阈值滑块 · 历史 · 上画布 · 关闭。全部是图标，名字和快捷键在提示里。
+    滑块两端不写字：划线本身就是读数，拖一下就知道方向；"划出几个 / 共几个"放在滑块的提示里。"""
+    THRESHOLD_TIP = "困惑阈值（[ ]）\n← 划更多　→ 划更少"
 
     def __init__(self, parent, threshold):
         super().__init__(parent)
         self.setObjectName("panel")
         self.setAccessibleName("划线工具条")
         self.setAttribute(Qt.WA_StyledBackground)
-        theme.styled(self, "panel", lambda: (
-            f"QLabel#sdd-gloss-count {{ color: {theme.INK_HEX}; font-size: 12px; }}"
-            "QSlider#sdd-gloss-threshold { min-height: 22px; }"))
+        theme.styled(self, "panel", lambda: "QSlider#sdd-gloss-threshold { min-height: 22px; }")
         h = QHBoxLayout(self)
         h.setContentsMargins(6, 4, 6, 4)
         h.setSpacing(4)
+        # 互斥的一对放进同一条底槽（分段控件）：选中 = 浅一档的底，不用强调色铺满——强调色留给"动作"
+        from PySide6.QtWidgets import QFrame
+        self.mode_box = QFrame()
+        self.mode_box.setProperty("role", "segment")
         self.b_freeze = IconButton("sdd-gloss-freeze", "freeze", "冻结画面", "屏幕定格在框选那一刻",
-                                   text="冻结", checkable=True, size=30, icon_px=16)
+                                   checkable=True, size=26, icon_px=15, segment=True)
         self.b_live = IconButton("sdd-gloss-follow", "follow", "跟随屏幕",
-                                 "只有划线能点，其余点击穿透；滚动后自动重新划线", text="跟随", checkable=True,
-                                 size=30, icon_px=16)
+                                 "只有划线能点，其余点击穿透；滚动后自动重新划线", checkable=True,
+                                 size=26, icon_px=15, segment=True)
         self.mode_group = QButtonGroup(self)
         self.mode_group.setExclusive(True)
         self.mode_group.addButton(self.b_freeze)
         self.mode_group.addButton(self.b_live)
         self.b_freeze.setChecked(True)
-        h.addWidget(self.b_freeze)
-        h.addWidget(self.b_live)
+        pair = QHBoxLayout(self.mode_box)
+        pair.setContentsMargins(2, 2, 2, 2)
+        pair.setSpacing(2)
+        pair.addWidget(self.b_freeze)
+        pair.addWidget(self.b_live)
+        h.addWidget(self.mode_box)
         self.sep_mode = _vsep()
         h.addWidget(self.sep_mode)
-        h.addSpacing(4)
-        tip = "困惑阈值\n往左 = 划更多（还有不懂的没被划出来）\n往右 = 划更少（划的我早就懂了）\n快捷键 [ ]"
-        more = QLabel("划多")
-        more.setProperty("role", "muted")
-        more.setToolTip(tip)
-        h.addWidget(more)
+        h.addSpacing(6)
         self.slider = QSlider(Qt.Horizontal)
         self.slider.setObjectName("sdd-gloss-threshold")
         self.slider.setAccessibleName("困惑阈值")
@@ -235,29 +350,26 @@ class Toolbar(QWidget):
         self.slider.setValue(int(threshold * 100))
         self.slider.setFixedWidth(112)
         self.slider.setFocusPolicy(Qt.StrongFocus)
-        self.slider.setToolTip(tip)
+        self.slider.setToolTip(self.THRESHOLD_TIP)
         h.addWidget(self.slider)
-        less = QLabel("划少")
-        less.setProperty("role", "muted")
-        less.setToolTip(tip)
-        h.addWidget(less)
-        self.count = QLabel()
-        self.count.setObjectName("sdd-gloss-count")
-        self.count.setMinimumWidth(48)
-        self.count.setAlignment(Qt.AlignCenter)
-        h.addWidget(self.count)
+        h.addSpacing(6)
         h.addWidget(_vsep())
         self.b_history = IconButton("sdd-gloss-history", "history", "划线历史", "", "H", size=30)
         h.addWidget(self.b_history)
         self.b_canvas = IconButton("sdd-gloss-tocanvas", "toCanvas", "整图上画布",
-                                   "整张图跟着鼠标放到画布上提问", "C", text="上画布", size=30, icon_px=16)
+                                   "整张图跟着鼠标放到画布上提问", "C", size=30)
         h.addWidget(self.b_canvas)
         self.b_close = IconButton("sdd-gloss-close", "close", "关闭划线", "", "Esc", size=30)
         h.addWidget(self.b_close)
 
+    def set_count(self, n=None, total=None):
+        """划出几个 / 共几个：不占工具条的位置，悬停滑块时看。n=None：还没有结果。"""
+        extra = f"\n划出 {n} / {total}" if n is not None else ""
+        self.slider.setToolTip(self.THRESHOLD_TIP + extra)
+
     def set_viewer(self, on: bool):
         """回看旧图：冻结/跟随没有意义——整段藏起来，而不是留两个灰掉的按钮。"""
-        for w in (self.b_freeze, self.b_live, self.sep_mode):
+        for w in (self.mode_box, self.b_freeze, self.b_live, self.sep_mode):
             w.setVisible(not on)
         for b in (self.b_freeze, self.b_live):
             b.setEnabled(not on)
@@ -291,7 +403,11 @@ class GlossOverlay(QWidget):
         self.viewer = viewer
         self.live = False
         self.capture_id = capture_id
+        if capture_id not in self.store.captures:
+            raise FileNotFoundError("找不到这张截图的记录")
         self.img = QPixmap(self.store.capture_path(capture_id))
+        if self.img.isNull():
+            raise FileNotFoundError("原截图已移走或无法读取")
         if viewer:
             g = self.rect()
             s = min(1.0, g.width() * 0.86 / self.img.width(), g.height() * 0.8 / self.img.height())
@@ -304,7 +420,9 @@ class GlossOverlay(QWidget):
         self.stale = False
         self._seq = 0
         self._task = None
-        self._explains = []             # 进行中的解释（关闭蒙版时一并取消，杀掉 CLI 子进程）
+        app.explanations.progress.connect(self._on_progress)
+        app.explanations.finished.connect(self._on_explained)
+        self._detail_timer = QTimer(self, interval=65, singleShot=True, timeout=self._flush_detail)
         self._last_sig = None
         self._stable = 0
 
@@ -325,9 +443,11 @@ class GlossOverlay(QWidget):
         self.popup.closed.connect(self._hide_popup)
         self.status = QLabel(self)
         self.status.setObjectName("sdd-gloss-status")
+        self.status.setTextFormat(Qt.PlainText)
         self.status.setStyleSheet(f"background: {theme.SURFACE_RGBA}; color:{theme.INK_HEX}; border-radius: 11px;"
                                   f" padding: 3px 12px; border: 1px solid {theme.LINE_RGBA}; font-size: 12px;")
         self.status.hide()
+        self._status_timer = QTimer(self, singleShot=True, timeout=self._hide_status)
 
         self._watch = QTimer(self, interval=450, timeout=self._poll_live)
         self._place_toolbar()
@@ -373,12 +493,13 @@ class GlossOverlay(QWidget):
         s.move(x, y)
 
     def _set_status(self, text: str, ms: int = 0):
+        self._status_timer.stop()
         self.status.setText(text)
         self._place_status()
         self.status.show()
         self.status.raise_()
         if ms:
-            QTimer.singleShot(ms, self._hide_status)
+            self._status_timer.start(ms)
 
     def _hide_status(self):
         self.status.hide()
@@ -406,12 +527,13 @@ class GlossOverlay(QWidget):
         self._seq += 1
         seq = self._seq
         self.gloss = self.store.add_gloss(self.capture_id)
-        self.toolbar.count.setText("…")
+        self.toolbar.set_count()
         self._set_status("分析中…")
         self.update()
         self._update_mask()
 
         def done(g):
+            self.app.canvas.request_save()
             if seq != self._seq or self.stale:  # 过期结果（已有更新的分析或画面又变了）：只进历史，不显示
                 return
             self.stale = False
@@ -421,9 +543,10 @@ class GlossOverlay(QWidget):
             self.update()
 
         def fail(msg):
+            self.app.canvas.request_save()
             if seq != self._seq:
                 return
-            self.toolbar.count.setText("")
+            self.toolbar.set_count()
             self._set_status("划线失败：" + msg[:80])
             self._update_mask()
 
@@ -434,8 +557,7 @@ class GlossOverlay(QWidget):
             return
         n = len(self.visible())
         total = len(self.gloss.terms)
-        self.toolbar.count.setText(f"{n} / {total}")
-        self.toolbar.count.setToolTip(f"划出 {n} 个，共找到 {total} 个")
+        self.toolbar.set_count(n, total)
 
     def _on_threshold(self, v):
         self.settings.threshold = v / 100
@@ -445,8 +567,15 @@ class GlossOverlay(QWidget):
 
     # ------------------------------------------------------------ 冻结 / 跟随
     def set_live(self, on):
-        if on == self.live and self.toolbar.b_live.isChecked() == on:
+        if self.viewer or (on == self.live and self.toolbar.b_live.isChecked() == on):
             return
+        if not on:
+            # 从同一次整屏截图取出冻结区域，不能把前一轮的图贴到新桌面上。
+            frozen = grab_screen(self.screen_)
+            img = crop_logical(frozen, self.region)
+            if img.isNull():
+                on = True
+                self._set_status("暂时无法冻结屏幕，请重试", 2400)
         self.live = on
         for b, v in ((self.toolbar.b_live, on), (self.toolbar.b_freeze, not on)):
             b.blockSignals(True)
@@ -454,56 +583,68 @@ class GlossOverlay(QWidget):
             b.blockSignals(False)
         self.popup.hide()
         if on:
-            self._last_sig = self._signature(self._grab_region())  # 以当前画面为基线，进入跟随不应立即作废划线
+            self._last_sig = self._signature(self.img.toImage())
             self._stable = 0
             self._watch.start()
         else:
             self._watch.stop()
-            # 重新冻结：以当前屏幕为准
-            from .qtutil import grab_screen
-            self.frozen = grab_screen(self.screen_)
-            if self.stale:
-                img = self._grab_region()
-                cap = self.store.add_capture_png(image_png(img), img.width(), img.height())
-                self.stale = False
-                self.run_analysis(cap.id)
+            self.frozen = frozen
+            if self.stale or self._changed(self._signature(img), self._signature(self.img.toImage())):
+                self._analyze_frame(img)
             else:
-                self.img = QPixmap(self.store.capture_path(self.capture_id))
+                self.img = QPixmap.fromImage(img)
         self._update_mask()
         self.update()
 
     def _grab_region(self) -> QImage:
-        from .qtutil import crop_logical
-        g = self.screen_.geometry()
-        pm = self.screen_.grabWindow(0, 0, 0, g.width(), g.height())
-        return crop_logical(pm, self.region)
+        r = self.region
+        img = self.screen_.grabWindow(0, r.x(), r.y(), r.width(), r.height()).toImage()
+        img.setDevicePixelRatio(1.0)
+        return img
+
+    def _analyze_frame(self, img):
+        src = self.region.translated(self.screen_.geometry().topLeft())
+        cap = self.store.add_capture_png(image_png(img), img.width(), img.height(), src.getRect())
+        self.stale = False
+        self.run_analysis(cap.id)
 
     @staticmethod
     def _signature(img: QImage):
         if img is None or img.isNull():
             return None
-        sig = img.scaled(48, 48, Qt.IgnoreAspectRatio, Qt.FastTransformation).convertToFormat(
-            QImage.Format_Grayscale8)
+        # RGB888 和 RGB32 的采样/灰度转换走不同的 Qt 路径，同一帧可能被误判为滚动。
+        # 桌面截图本来就是 32 位，只需在 48×48 的小图上统一格式。
+        if img.depth() != 32:
+            img = img.convertToFormat(QImage.Format_RGB32)
+        sample = img.scaled(48, 48, Qt.IgnoreAspectRatio, Qt.FastTransformation)
+        sig = sample.convertToFormat(QImage.Format_RGB32).convertToFormat(QImage.Format_Grayscale8)
         return bytes(sig.constBits())[: 48 * 48]
 
+    @staticmethod
+    def _changed(current, previous):
+        if previous is None:
+            return True
+        return sum(abs(a - b) for a, b in zip(current[::3], previous[::3])) > 2 * len(current) / 3
+
     def _poll_live(self):
+        if not self.live:
+            return
         img = self._grab_region()
         sig_b = self._signature(img)
         if sig_b is None:
             return
-        if self._last_sig is not None:
-            diff = sum(abs(a - b) for a, b in zip(sig_b[::3], self._last_sig[::3])) / (len(sig_b) / 3)
-        else:
-            diff = 999
-        self._last_sig = sig_b
-        if diff > 2.0:
+        if self._changed(sig_b, self._last_sig):
+            self._last_sig = sig_b
             # 画面在变（滚动中）：作废并取消在途分析——它们分析的是旧画面，晚到的结果不能再画上来
-            cancel_analysis(self.store, self._task, self.gloss, "画面已变化，已取消")
-            self._seq += 1
             if not self.stale:
+                cancel_analysis(self.store, self._task, self.gloss, "画面已变化，已取消")
+                self.app.canvas.request_save()
+                self._seq += 1
                 self.stale = True
                 self.popup.hide()
                 self.status.hide()
+                self.hover = None
+                self.toolbar.set_count()
                 self._update_mask()
                 self.update()
             self._stable = 0
@@ -512,11 +653,8 @@ class GlossOverlay(QWidget):
             self._stable += 1
             if self._stable >= 2:
                 self._stable = 0
-                cap = self.store.add_capture_png(image_png(img), img.width(), img.height(),
-                                                 [self.region.x(), self.region.y(), self.region.width(),
-                                                  self.region.height()])
-                self.run_analysis(cap.id)
-                self.stale = False
+                self._last_sig = sig_b
+                self._analyze_frame(img)
 
     # ------------------------------------------------------------ 绘制
     def paintEvent(self, e):
@@ -541,7 +679,7 @@ class GlossOverlay(QWidget):
             p.setPen(QPen(gloss(110), 1, Qt.DashLine))
             p.setBrush(Qt.NoBrush)
             p.drawRect(self.region.adjusted(-1, -1, 0, 0))
-        pinned = self.store.pinned_texts(self.capture_id)
+        pinned = self.store.pinned_terms(self.capture_id)
         for t in self.visible():
             r = self.term_rect(t)
             hot = self.hover is t or (self.popup.isVisible() and self.popup.term is t)
@@ -558,7 +696,7 @@ class GlossOverlay(QWidget):
             p.setPen(QPen(col, (2.6 if hot else 1.4 + 1.2 * c), Qt.SolidLine, Qt.RoundCap))
             y = r.bottom() + 1.5
             p.drawLine(QPointF(r.left(), y), QPointF(r.right(), y))
-            if t.text in pinned:  # 已钉到画布：主色底的图钉徽标（比"已解释"的小点更强一级）
+            if (t.text.strip(), t.brief.strip()) in pinned:
                 cc = QPointF(r.right() + 4, r.top() - 2)
                 ring = QColor(theme.CARD)
                 ring.setAlpha(255)
@@ -596,12 +734,13 @@ class GlossOverlay(QWidget):
         self.open_term(t)
 
     def open_term(self, t):
+        self._detail_timer.stop()
         r = self.term_rect(t)
         avoid = [self.toolbar.geometry().adjusted(-4, -4, 4, 4)]
         if self.status.isVisible():
             avoid.append(self.status.geometry())
         self.popup.show_term(t, QPoint(int(r.left()), int(r.bottom() + 8)),
-                             pinned=self.store.pinned_node(self.capture_id, t.text) is not None,
+                             pinned=self.store.pinned_node(self.capture_id, t.text, t.brief) is not None,
                              anchor=r.toAlignedRect(), avoid=avoid)
         self._update_mask()
         self.update()
@@ -609,39 +748,34 @@ class GlossOverlay(QWidget):
             self._explain(t)
 
     def _explain(self, t):
-        cached = self.store.explain_cache.get(t.text.lower())
-        if cached:
-            t.detail = cached
-            self.popup.set_detail(cached)
-            return
-        png = self.store.capture_png(self.capture_id)
-        ctx = getattr(self.gloss, "_ocr_text", "") or "、".join(x.text for x in self.gloss.terms)
-        client = self.app.client()
-        buf = []
+        text = self.app.explanations.request(self.gloss, t)
+        if text and self.popup.isVisible() and self.popup.term is t:
+            self._set_detail(text)
 
-        def work(progress, cancel):
-            return client.explain(t.text, png, ctx, self.settings.profile, progress, cancel=cancel)
+    def _showing_key(self):
+        t = self.popup.term
+        if t and self.popup.isVisible():
+            return self.store.explanation_key(self.capture_id, t.text, t.brief)
+        return None
 
-        def delta(s):
-            buf.append(s)
-            if self.popup.term is t:
-                self.popup.set_detail("".join(buf))
+    def _set_detail(self, text):
+        self.popup.set_detail(text)
+        self._update_mask()
 
-        def done(text):
-            t.detail = text
-            self.store.explain_cache[t.text.lower()] = text
-            self.store.save()
-            if self.popup.term is t:
-                self.popup.set_detail(text)
-                self._update_mask()
-            self.update()
+    def _on_progress(self, key):
+        if not self._detail_timer.isActive() and self._showing_key() == key:
+            self._detail_timer.start()
 
-        def fail(msg):
-            if self.popup.term is t:
-                self.popup.set_detail("**生成失败**：" + msg)
+    def _flush_detail(self):
+        job = self.app.explanations.pending.get(self._showing_key())
+        if job:
+            self._set_detail("".join(job.parts))
 
-        self._explains = [x for x in self._explains if x in Task._alive]
-        self._explains.append(run_task(work, done, fail, delta, with_cancel=True))
+    def _on_explained(self, key, text):
+        if self._showing_key() == key:
+            self._detail_timer.stop()
+            self._set_detail(text)
+        self.update()
 
     def _hide_popup(self):
         self.popup.hide()
@@ -649,6 +783,9 @@ class GlossOverlay(QWidget):
         self.update()
 
     def keyPressEvent(self, e):
+        if e.modifiers() & (Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier):
+            super().keyPressEvent(e)
+            return
         k = e.key()
         term = self.popup.term if self.popup.isVisible() else None
         if k == Qt.Key_Escape:
@@ -680,12 +817,12 @@ class GlossOverlay(QWidget):
 
     def closeEvent(self, e):
         self._watch.stop()
+        self._status_timer.stop()
+        self._detail_timer.stop()
         cancel_analysis(self.store, self._task, self.gloss, "蒙版已关闭，已取消")
-        for x in self._explains:
-            x.cancel()
-        self._explains = []
+        self.app.explanations.cancel(keep_pinned=True)
         self._seq += 1
-        self.store.save()
+        self.app.canvas.request_save()
         self.closed.emit()
         super().closeEvent(e)
 
@@ -693,11 +830,10 @@ class GlossOverlay(QWidget):
     def _pin(self, term):
         """钉到画布。弹窗保持打开并切到"已钉"状态，词旁边出现小图钉——后果就地可见。重复钉不会产生重复节点。"""
         n = self.store.pin_term(self.gloss, term)
-        self.store.save()
+        self.app.canvas.request_save()
         self.app.canvas.sync()
         if self.popup.isVisible() and self.popup.term is term:
             self.popup.set_pinned(True)
-        self._set_status(f"已钉到画布：{term.text}", 1800)
         self._update_mask()
         self.update()
         return n
@@ -705,8 +841,9 @@ class GlossOverlay(QWidget):
     def _pin_clicked(self, term):
         if term is None:
             return
-        if self.store.pinned_node(self.capture_id, term.text) is not None:
-            self._go_to_node(self.store.pinned_node(self.capture_id, term.text))   # 已钉：再点 = 去画布看
+        node = self.store.pinned_node(self.capture_id, term.text, term.brief)
+        if node is not None:
+            self._go_to_node(node)
         else:
             self._pin(term)
 

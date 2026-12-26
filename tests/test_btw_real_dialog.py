@@ -77,7 +77,7 @@ def test_btw_from_local_record_with_real_dialog(app, scene, menus):
     from sdd.store import DONE
     c = scene["c"]
     seen = _drive_dialog("编号是多少？", pick_tid=scene["tid"])
-    menus["pick"] = "顺便问一段本机对话"
+    menus["pick"] = "顺便问一句"
     c.canvas_menu(QPoint(5, 5), QPointF(600, 600))
     assert seen.get("state", {}).get("visible") and seen.get("found"), seen
     assert seen.get("ok_enabled") and seen.get("closed_by_ok"), seen
@@ -118,6 +118,26 @@ def test_btw_steps_are_logged_without_text(app, scene, menus):
         assert ev in log, ev
     assert "accepted=True" in log and "visible=True" in log
     assert "不该出现在日志里" not in log                                   # 只记长度，不记原文
+
+
+def test_btw_does_not_use_tmux_or_psmux(app, scene, monkeypatch):
+    """顺便问的整条路径（会话入口和本机记录入口）只用 Agent 自己的会话记录，不碰 tmux/psmux。"""
+    from sdd import sessions, transcripts
+    from sdd.store import DONE
+
+    def boom(*a, **k):
+        raise AssertionError("顺便问不应调用 tmux/psmux")
+    monkeypatch.setattr(sessions, "find_exe", boom)
+    monkeypatch.setattr(sessions, "Mux", boom)
+    app.sessions.active = False                  # 后台定时轮询是终端同步功能，和顺便问无关
+    c = scene["c"]
+    n = c.fork_session(scene["ses"].id, "编号是多少？", "btw")
+    assert n is not None and wait_until(lambda: n.status == DONE, 15), (n.status if n else None, n.answer if n else "")
+    assert n.answer.startswith("BTW 编号是多少？")
+    rec = next(r for r in transcripts.recent_records() if r.session_id == scene["tid"])
+    leaf = c.fork_record(QPointF(600, 600), (rec, "再问一次", "btw"))
+    assert leaf is not None and wait_until(lambda: leaf.status == DONE, 15), leaf
+    assert leaf.answer.startswith("BTW 再问一次")
 
 
 def _type_enter(c, text):
@@ -175,6 +195,14 @@ def test_btw_alone_opens_dialog_and_plain_node_refuses(app, scene, monkeypatch):
     assert len([n for n in app.store.nodes.values() if n.origin == "fork"]) == 1
     assert not app.store.children(plain.id)
     assert c.composer.edit.toPlainText() == "/btw 你好"                # 没发出去，原文留着
+
+
+def test_btw_check_rejects_if_selected_record_disappeared(app, scene, monkeypatch):
+    sent = []
+    monkeypatch.setattr(app.sessions, "fork_once", lambda sid, nid: sent.append(nid))
+    seen = _drive_dialog("确认目标", pick_tid="missing-after-scan")
+    assert app.canvas.fork_record() is None
+    assert seen["rows"] and not seen["found"] and not sent
 
 
 def test_btw_check_unknown_id_fails_without_fallback(app, scene, tmp_path, monkeypatch):
@@ -310,11 +338,11 @@ def test_record_picker_reaches_old_records_and_filters(app, tmp_path, monkeypatc
     # 筛选框
     dlg, task = c.open_record_dialog()
     try:
-        assert wait_until(lambda: dlg.status.text().startswith("共"), 15), dlg.status.text()
+        assert wait_until(lambda: dlg.done_loading, 15), dlg.status.text()
         dlg.filter.setText("proj58")
         shown = [i for i in range(dlg.list.count()) if not dlg.list.isRowHidden(i)]
         assert [dlg.records[i].session_id for i in shown] == [target]
-        assert dlg.record().session_id == target and "筛出 1 段" in dlg.status.text()
+        assert dlg.record().session_id == target and dlg.status.text() == ""     # 读完不再写数量
         dlg.filter.setText("00000012")                                     # id 开头
         assert dlg.record().session_id == ids[12]
         dlg.filter.setText("没有这样的目录")

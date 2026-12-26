@@ -74,7 +74,7 @@ def test_panel_reaches_all_sessions_and_reopens_correct_capture(app):
     c.b_hist.setChecked(True)
     p = c.history
     assert len(p.matches) == N and p.list.count() == p.PAGE
-    assert f"0 / {N}" in p.footer.text() or f"{p.PAGE} / {N}" in p.footer.text()
+    assert p.footer.isHidden() and not p.footer.text()          # 有结果时不写条数
 
     # 滚到底会继续加载，直到全部
     sb = p.list.verticalScrollBar()
@@ -84,7 +84,7 @@ def test_panel_reaches_all_sessions_and_reopens_correct_capture(app):
             break
         sb.setValue(sb.maximum())
     assert p.shown == N and p.list.count() == N
-    assert f"{N} / {N}" in p.footer.text()
+    assert p.footer.isHidden()
     listed = [p.list.item(i).data(0x0100) for i in range(N)]
     assert len(set(listed)) == N and set(listed) == {g for g, _ in ids}
 

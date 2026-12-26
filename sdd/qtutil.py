@@ -1,6 +1,7 @@
 """Qt 侧的公共工具：后台任务、截屏、图片渲染、主题。"""
 from __future__ import annotations
 
+import struct
 import threading
 import traceback
 from pathlib import Path
@@ -8,6 +9,7 @@ from pathlib import Path
 from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QObject, QPoint, QPointF, QRect, Qt, Signal, Slot
 from PySide6.QtGui import (QColor, QCursor, QGuiApplication, QIcon, QImage, QPainter, QPainterPath,
                            QPen, QPixmap)
+from shiboken6 import isValid
 
 from . import theme
 
@@ -62,30 +64,43 @@ class Task(QObject):
     def cancel_requested(self) -> bool:
         return self.cancelled
 
-    def start(self):
+    def start(self, pool=None, *, with_cancel=False):
         Task._alive.add(self)
+
+        def deliver(signal, value):
+            # 退出时 Qt 可能在后台读完之前先销毁了信号源。只处理这个竞态，
+            # 正常运行中的信号错误仍应暴露给调用者。
+            try:
+                signal.emit(value)
+            except RuntimeError:
+                if isValid(self):
+                    raise
+                Task._alive.discard(self)
+
+        def progress(text):
+            if not self.cancelled:
+                deliver(self._delta, text)
 
         def run():
             try:
-                res = self.fn(self._delta.emit)
-                self._done.emit(res)
+                res = self.fn(progress, self.cancel_requested) if with_cancel else self.fn(progress)
             except Exception as e:  # noqa
-                if not self.cancelled:          # 主动取消是预期结果，不刷屏
+                if not self.cancelled and isValid(self):
                     traceback.print_exc()
-                self._failed.emit(str(e) or type(e).__name__)
+                deliver(self._failed, str(e) or type(e).__name__)
+            else:
+                deliver(self._done, res)
 
-        threading.Thread(target=run, daemon=True).start()
+        if pool is None:
+            threading.Thread(target=run, daemon=True).start()
+        else:
+            pool.start(run)
         return self
 
 
-def run_task(fn, on_done=None, on_fail=None, on_delta=None, with_cancel=False) -> Task:
+def run_task(fn, on_done=None, on_fail=None, on_delta=None, with_cancel=False, pool=None) -> Task:
     """with_cancel=True 时 fn 签名为 fn(progress, cancel)，cancel() 返回是否已请求取消。"""
-    if with_cancel:
-        holder = {}
-        t = Task(lambda progress: fn(progress, lambda: holder["t"].cancelled), on_done, on_fail, on_delta)
-        holder["t"] = t
-        return t.start()
-    return Task(fn, on_done, on_fail, on_delta).start()
+    return Task(fn, on_done, on_fail, on_delta).start(pool, with_cancel=with_cancel)
 
 
 def screen_at_cursor():
@@ -146,14 +161,17 @@ def _draw_strokes(p: QPainter, strokes, scale, frame):
 
 def render_attachment(store, att, max_side=1568) -> bytes:
     """把 attachment（原图 + 圈画）合成为发送给模型的 PNG，并限制最长边。"""
-    img = QImage(store.capture_path(att.capture_id)).convertToFormat(QImage.Format_ARGB32)
+    img = QImage(store.capture_path(att.capture_id))
+    if img.isNull():
+        return b""
     if att.strokes:
+        img = img.convertToFormat(QImage.Format_ARGB32)
+        cap = store.captures[att.capture_id]
+        frame = cap.poster_index if cap.kind == "video" else None
         p = QPainter(img)
-        draw_strokes(p, att.strokes)
+        draw_strokes(p, att.strokes, frame=frame)
         p.end()
-    if max(img.width(), img.height()) > max_side:
-        img = img.scaled(max_side, max_side, Qt.KeepAspectRatio, Qt.SmoothTransformation)
-    return image_png(img)
+    return image_png(_fit(img, max_side))
 
 
 def _fit(img: QImage, max_side: int) -> QImage:
@@ -173,28 +191,42 @@ def attachment_images(store, att, max_video_frames: int = 8, max_side=1568):
     图片：原图 + 圈画；录屏：有界的代表帧序列（带时间戳标签），每帧叠加画在该帧上的笔迹。"""
     from .ai import ChatImage
     from .video import AviReader, frame_time, select_frames
+    missing = ChatImage(b"", "【原附件已丢失或损坏】")
     cap = store.captures.get(att.capture_id)
     if cap is None:
-        return []
+        return [missing]
     if cap.kind != "video":
-        return [ChatImage(render_attachment(store, att, max_side))]
-    rd = AviReader(store.video_path(cap.id))
-    n = len(rd)
-    forced = [s.t for s in att.strokes if getattr(s, "t", None) is not None]
-    idxs = select_frames(n, cap.frame_diff, max_video_frames, forced)
+        png = render_attachment(store, att, max_side)
+        return [ChatImage(png)] if png else [missing]
+    try:
+        rd = AviReader(store.video_path(cap.id))
+        forced = [s.t for s in att.strokes if s.t is not None]
+        idxs = select_frames(len(rd), cap.frame_diff, max_video_frames, forced)
+        frames = zip(idxs, rd.frames(idxs))
+    except (OSError, ValueError, struct.error, IndexError):
+        frames = ()
     out = []
-    for j, (i, data) in enumerate(zip(idxs, rd.frames(idxs))):
-        img = QImage.fromData(data, "JPG").convertToFormat(QImage.Format_ARGB32)
-        if any(getattr(s, "t", None) in (None, i) for s in att.strokes):
+    for i, data in frames:
+        img = QImage.fromData(data, "JPG")
+        if img.isNull():
+            continue
+        if any(s.t in (None, i) for s in att.strokes):
+            img = img.convertToFormat(QImage.Format_ARGB32)
             p = QPainter(img)
-            draw_strokes(p, att.strokes, 1.0, frame=i)
+            draw_strokes(p, att.strokes, frame=i)
             p.end()
         t = frame_time(cap.frame_times, i, cap.fps)
-        label = f"帧 {j + 1}/{len(idxs)} · t={t:.1f}s"
-        if j == 0:
-            label = (f"【录屏】时长 {cap.duration:.1f} 秒，共 {n} 帧；以下按时间顺序给出 {len(idxs)} 个代表帧"
-                     f"（首末帧、画面变化最大处、用户圈画处）。\n" + label)
-        out.append(ChatImage(image_png(_fit(img, max_side)), label))
+        out.append(ChatImage(image_png(_fit(img, max_side)), f"t={t:.1f}s"))
+    if not out:
+        poster = render_attachment(store, att, max_side)
+        if poster:
+            return [ChatImage(poster, "【录屏文件读不出来，下面是它的预览帧】")]
+        return [missing]
+    for j, item in enumerate(out, 1):
+        item.label = f"帧 {j}/{len(out)} · {item.label}"
+    note = "（部分帧损坏，已跳过）" if len(out) != len(idxs) else "（首末帧、画面变化最大处、用户圈画处）"
+    out[0].label = (f"【录屏】时长 {cap.duration:.1f} 秒，共 {len(rd)} 帧；以下按时间顺序给出 {len(out)} 个代表帧"
+                    f"{note}。\n" + out[0].label)
     return out
 
 

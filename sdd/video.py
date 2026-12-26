@@ -28,10 +28,14 @@ class AviWriter:
         self.f = open(path, "wb")
         self.index = []           # (offset_from_movi_fourcc, size)
         self.max_frame = 0
-        self._write_headers(0, fps)
-        self.movi_list_pos = self.f.tell()
-        self.f.write(b"LIST" + b"\0\0\0\0" + b"movi")
-        self.movi_fourcc_pos = self.movi_list_pos + 8
+        try:
+            self._write_headers(0, fps)
+            self.movi_list_pos = self.f.tell()
+            self.f.write(b"LIST" + b"\0\0\0\0" + b"movi")
+            self.movi_fourcc_pos = self.movi_list_pos + 8
+        except Exception:
+            self.abort()
+            raise
 
     def _headers(self, nframes: int, fps: float) -> bytes:
         us_per_frame = int(round(1_000_000 / max(0.01, fps)))

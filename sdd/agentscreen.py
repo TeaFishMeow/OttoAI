@@ -94,9 +94,9 @@ class Line:
 def _is_gray(params: list, i: int) -> tuple:
     """解析一个前景色参数，返回 (是否灰色, 消耗的参数个数)。"""
     p = params[i]
-    if p in (90, 30 + 0 + 8):          # 亮黑 = 灰
+    if p == 90:                         # 亮黑 = 灰。38 是扩展前景色的前缀。
         return True, 1
-    if p == 38 and i + 2 < len(params) + 1 and i + 1 < len(params):
+    if p == 38 and i + 1 < len(params):
         if params[i + 1] == 5 and i + 2 < len(params):
             n = params[i + 2]
             return (232 <= n <= 248 or n in (8, 59, 102, 145, 242, 243, 244, 245, 246)), 3
@@ -243,17 +243,11 @@ class Screen:
     has_input: bool = False         # 认出了输入框（忙的时候也看：插话前要确认输入框在、而且是空的）
 
     def turn_for(self, key: str, after: int = 0):
-        """找"我们发出去的那一轮"：优先按回显匹配（从后往前，且不早于 after），否则按序号 after。"""
+        """只在新增轮次里找第一条匹配的回显。用户也可能从终端里提交另一问。"""
         if key:
-            for i in range(len(self.turns) - 1, after - 1, -1):
-                if i >= 0 and (self.turns[i].key.startswith(key[:24]) or key.startswith(self.turns[i].key[:24])
-                               and len(self.turns[i].key) >= 8):
+            for i in range(max(0, after), len(self.turns)):
+                if self.turns[i].key == key:
                     return i, self.turns[i]
-            for i in range(len(self.turns) - 1, after - 1, -1):     # CLI 把长粘贴折叠成占位
-                if i >= 0 and re.match(r"\[(pasted text|image)", self.turns[i].key):
-                    return i, self.turns[i]
-        if 0 <= after < len(self.turns):
-            return after, self.turns[after]
         return -1, None
 
 
@@ -265,6 +259,8 @@ def _placeholder_by_cursor(line: "Line", draft: str, sig: dict, cursor) -> bool:
     - 是已知占位提示：有光标信息就按光标判断；没有光标信息时按"草稿"处理——宁可不发，也不往用户敲的字里粘贴。"""
     if not draft or sig.get("placeholder") is None or not sig["placeholder"].match(draft):
         return False
+    if callable(cursor):
+        cursor = cursor()       # 只有颜色丢失、且内容像占位提示时才需要一次额外的终端查询。
     if cursor is None:
         return False
     t = line.text
@@ -367,6 +363,14 @@ def parse(raw: str, provider: str = "", cursor=None) -> Screen:
     else:
         state, detail = "idle", "空闲"
     body = lines[:ci] if ci >= 0 else lines
+    # Claude 在输入框上方用同一个 ❯ 标出当前命令候选。这一行还没提交。
+    if provider == "claude" and draft.startswith("/") and body and RULE.match(body[-1].text):
+        for i in range(len(body) - 2, max(-1, len(body) - 14), -1):
+            if not body[i].text.strip():
+                break
+            if re.match(r"^  ❯ /\S+\s{2,}\S", body[i].text):
+                body = body[:i]
+                break
     starts = [k for k, ln in enumerate(body) if sig["banner"].search(ln.text) and not _is_echo(ln.text, sig)
               and not sig["bullet"].match(ln.text)]
     if starts:

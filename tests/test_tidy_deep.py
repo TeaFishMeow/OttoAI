@@ -189,6 +189,22 @@ def test_real_agent_session_chain(store, low_recursion):
     assert len(pos2) == DEPTH + 2
 
 
+def test_deep_session_removal_and_order(store, low_recursion):
+    ses = AgentSession("s", "psmux", "history")
+    head = store.add_session(ses)
+    main = chain(store, "t", DEPTH, 1.0, parent=head.id, session_id=ses.id)
+    add(store, "older", head.id, 0.5, origin="fork")
+    add(store, "peer", head.id, 1.0, origin="fork")
+    add(store, "survivor", None, 1.0)
+    assert store.child_index()[head.id] == ["older", main[0], "peer"]
+    assert store.session_tail(ses.id).id == main[-1]
+    removed = []
+    store.subscribe(lambda kind, obj: removed.append(obj) if kind == "delete" else None)
+    store.remove_session(ses.id)
+    assert removed == ["older", *reversed(main), "peer", head.id]
+    assert list(store.nodes) == ["survivor"]
+
+
 def test_deep_mixed_tree(store, low_recursion):
     """深主干 + 中途分叉出的长子链 + 叶子扇出 + 多个连通块。"""
     trunk = chain(store, "t", 900, 1.0)

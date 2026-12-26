@@ -171,6 +171,8 @@ class HookThread:
         ids = {}
         labels = {"capture": "截图提问", "canvas": "打开画布", "gloss": "划线读屏", "record": "录屏"}
         for i, (name, spec) in enumerate(self.hotkeys.items(), start=1):
+            if not (spec or "").strip():
+                continue                          # 设置里留空 = 不用这个快捷键，不算失败
             hk = parse_hotkey(spec)
             label = labels.get(name, name)
             if not hk:
@@ -215,6 +217,10 @@ class HookThread:
             return pid.value == my_pid
 
         def proc(nCode, wParam, lParam):
+            # 全局钩子：系统里每一次鼠标移动都会进到这里（要拿 GIL）。没按中键时的移动是绝大多数，
+            # 不解结构体、不做判断，立刻交还，免得界面线程忙时拖慢整个系统的指针。
+            if wParam == WM_MOUSEMOVE and not state["down"]:
+                return user32.CallNextHookEx(None, nCode, wParam, lParam)
             if nCode == 0 and self.middle_drag:
                 info = ctypes.cast(lParam, ctypes.POINTER(MSLLHOOKSTRUCT)).contents
                 injected = info.flags & LLMHF_INJECTED

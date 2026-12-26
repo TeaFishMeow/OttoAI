@@ -143,3 +143,51 @@ def test_scroll_follow_refresh_and_stale_ordering(setup):
     assert ov.mask().contains(ov.term_rect(t).center().toPoint())
     # 历史完整保留了每一次分析
     assert len(app.store.gloss_history()) == 4
+
+
+def test_freeze_uses_the_same_frame_even_before_the_next_poll(setup, monkeypatch):
+    app, client = setup
+    img = page(0)
+    region = QRect(40, 70, img.width(), img.height())
+    screen = QApplication.primaryScreen()
+    client.release(0)
+    app._on_gloss_selected(img, region, QPixmap.fromImage(img), screen)
+    ov = app.gloss_overlay
+    assert wait_until(lambda: ov.visible())
+    ov.set_live(True)
+    ov._watch.stop()
+    latest = page(300)
+    frozen = QPixmap(800, 600)
+    frozen.fill(QColor("white"))
+    p = QPainter(frozen)
+    p.drawImage(region.topLeft(), latest)
+    p.end()
+    monkeypatch.setattr("sdd.gloss.grab_screen", lambda _: frozen)
+    old = ov.capture_id
+    client.release(1)
+    ov.set_live(False)
+    assert wait_until(lambda: [t.text for t in ov.visible()] == ["call1"])
+    assert ov.capture_id != old and not ov.live
+    assert app.store.captures[ov.capture_id].src == list(region.getRect())
+    assert ov._signature(ov.img.toImage()) == ov._signature(latest)
+
+
+def test_live_grab_only_reads_the_selected_region(setup):
+    app, client = setup
+    img = page(0)
+    client.release(0)
+    app._on_gloss_selected(img, QRect(0, 0, 600, 240), None, QApplication.primaryScreen())
+    ov = app.gloss_overlay
+    assert wait_until(lambda: ov.visible())
+
+    class Screen:
+        def grabWindow(self, wid, x, y, width, height):
+            assert (wid, x, y, width, height) == (0, 35, 80, 300, 120)
+            pm = QPixmap.fromImage(img)
+            pm.setDevicePixelRatio(2)
+            return pm
+
+    ov.region = QRect(35, 80, 300, 120)
+    ov.screen_ = Screen()
+    region = ov._grab_region()
+    assert region.devicePixelRatio() == 1 and region.size() == img.size()

@@ -158,3 +158,25 @@ def test_pin_term(home):
     n = st.pin_term(g, t)
     assert n.status == DONE and n.answer == "详细解释" and n.origin == "gloss"
     assert n.attachments[0].capture_id == cap.id and n.attachments[0].strokes  # 自动框出该词
+
+
+def test_pin_distinct_meanings_and_restore_legacy_pin(home):
+    st = Store(str(home))
+    g = st.add_gloss(st.add_capture_png(PNG_1PX, 1, 1).id)
+    a = Term("a", "调", [10, 10, 16, 18], .9, "旋律的调性", "音乐")
+    b = Term("b", "调", [80, 20, 16, 18], .9, "调整速度", "操作")
+    g.terms = [a, b]
+    old = st.pin_term(g, b)
+    old.meta.clear()
+    old.answer = "后来改过的答案"
+    st.save()
+    st = Store(str(home))
+    g = st.glosses[g.id]
+    assert st.pinned_node(g.capture_id, a.text, a.brief) is None
+    assert st.pin_term(g, b).id == old.id
+    assert st.pin_term(g, a).answer == a.detail
+    assert st.pin_count(g.capture_id) == 2
+    assert st.pinned_texts(g.capture_id) == {"调"}
+    st.save()
+    st = Store(str(home))
+    assert st.pin_term(g, a).id != old.id and len(st.nodes) == 2

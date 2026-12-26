@@ -156,6 +156,31 @@ def test_clear_switches_record_and_keeps_following(app, agent, cfg):
     assert m.answer == "ECHO 画布上接着问 | 附图 0"
 
 
+def test_clear_then_send_from_canvas_before_next_poll(app, agent, cfg):
+    """同一个 Claude 进程已经换了记录，画布还没有收到这次变化。"""
+    from sdd.sessions import claude_pid_session
+    from sdd.store import DONE
+    mgr, head, ses = record_session(app, agent)
+    type_and_send(app.canvas, "继续")
+    first = app.store.session_tail(ses.id)
+    assert wait_until(lambda: first.status == DONE, 10)
+    original = ses.transcript_id
+    mgr.active = False
+    tm("send-keys", "-t", tgt(ses), "-l", "/clear")
+    tm("send-keys", "-t", tgt(ses), "Enter")
+    ident = {"pid": ses.agent_pid, "started": ses.agent_started}
+    assert wait_until(lambda: claude_pid_session(ident) not in ("", original), 5)
+    assert ses.transcript_id == original
+    type_and_send(app.canvas, "继续")
+    second = app.store.session_tail(ses.id)
+    assert wait_until(lambda: second.status == DONE, 8), (second.status, second.meta)
+    assert ses.transcript_id == claude_pid_session(ident)
+    assert (first.meta["tid"], second.meta["tid"]) == (original, ses.transcript_id)
+    assert first.meta["tindex"] == second.meta["tindex"] == ses.tindex == 0
+    assert [n.id for n in app.store.session_chain(ses.id)] == [head.id, first.id, second.id]
+    assert [t.prompt for t in rec_turns(cfg, ses)] == ["继续"]
+
+
 # ---------------------------------------------------------------- 旧版（按屏幕读）的链：第一次绑定记录时补全回答
 def test_old_screen_read_chain_is_repaired_from_record(app, agent, cfg):
     from sdd.store import DONE

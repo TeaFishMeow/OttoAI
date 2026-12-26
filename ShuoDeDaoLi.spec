@@ -17,7 +17,7 @@ a = Analysis(
     hiddenimports=hidden,
     excludes=["tkinter", "PySide6.QtWebEngineCore", "PySide6.QtQml", "PySide6.QtQuick", "PySide6.Qt3DCore",
               "PySide6.QtMultimedia", "PySide6.QtPdf"],
-    datas=[("assets/icon.png", "assets")] + collect_data_files("ziamath")
+    datas=[("assets/icon.png", "assets"), ("sdd/shaders/*.qsb", "sdd/shaders")] + collect_data_files("ziamath")
           + collect_data_files("ziafont") + collect_data_files("latex2mathml"),
 )
 pyz = PYZ(a.pure)

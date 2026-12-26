@@ -15,7 +15,6 @@ import math
 import os
 import random
 import re
-import shutil
 import sys
 import tempfile
 import time
@@ -106,20 +105,18 @@ def _leftovers():
 
 
 def run_kind(kind, timeout, log):
+    from .app import diagnostic_app
+    t0 = time.monotonic()
+    with diagnostic_app("sdd-clicheck-") as app:
+        return _check_agent(app, kind, timeout, log, time.monotonic() - t0)
+
+
+def _check_agent(app, kind, timeout, log, startup):
     from . import agents
-    from .app import App
     from .qtutil import image_png
     from .store import DONE, Stroke, Term, new_id
 
     res = []
-    home = tempfile.mkdtemp(prefix="sdd-clicheck-")
-    old_home = os.environ.get("SDD_HOME")
-    os.environ["SDD_HOME"] = home
-    t0 = time.monotonic()
-    app = App(QApplication.instance())
-    startup = time.monotonic() - t0
-    if app.hooks:                       # 不和正在运行的说的道理抢快捷键
-        app.hooks.stop()
     infos = agents.REGISTRY.wait(90)
     log(f"\n=== {kind}-cli ===  App 构造 {startup:.2f}s（检测在后台），检测完成={agents.REGISTRY.done}")
     for k, i in infos.items():
@@ -255,22 +252,6 @@ def run_kind(kind, timeout, log):
     except Exception as e:  # 透明报告，不吞错
         import traceback
         record("异常", False, 0, traceback.format_exc(limit=4), str(e))
-    finally:
-        for w in (app.gloss_overlay, c):
-            if w is not None:
-                w.hide()
-        app.tray.hide()
-        if app.hooks:
-            app.hooks.stop()
-        agents.kill_all()
-        for tm in (c._save_timer, c._flush, c._anim):   # 临时数据目录马上要删：停掉延迟保存
-            tm.stop()
-        app.store._listeners.clear()
-        if old_home is None:
-            os.environ.pop("SDD_HOME", None)
-        else:
-            os.environ["SDD_HOME"] = old_home
-        shutil.rmtree(home, ignore_errors=True)
     return res
 
 

@@ -509,7 +509,7 @@ def test_cli_check_entrypoint_with_fake_cli(tmp_path, fake):
            "SDD_CLICHECK_TIMEOUT": "20"}
     env.pop("SDD_NO_CLI_DETECT", None)
     r = subprocess.run([sys.executable, "-m", "sdd", "--cli-check", "codex"], cwd=root, env=env,
-                       capture_output=True, text=True, timeout=240)
+                       capture_output=True, timeout=240)
     report = (tmp_path / "h" / "clicheck.txt").read_text(encoding="utf-8")
     assert "Codex CLI 0.999.0：已登录" in report
     assert "[FAIL] 截图" in report and "RESULT: FAILED" in report and r.returncode == 1   # 不冒充成功

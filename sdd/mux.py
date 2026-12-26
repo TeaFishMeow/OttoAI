@@ -7,8 +7,8 @@
   没有发送任意按键、没有 synchronize-panes、没有批量发送的接口。
   psmux 上"放文字"内部会用到 Ctrl+J（行间换行），以及空输入框上一次 Ctrl+J + 退格的能力探测（probe_newline）；
   这两个键只作用于 Agent 的输入框内容，不会做出任何选择或确认。
-- 命令行参数是列表，不经过 shell。tmux 上用户文字通过临时文件 load-buffer；psmux 上 paste-buffer 不可用
-  （Windows 实测返回 1），改用 send-keys -l（字面输入，文字是 argv 里的一项）。
+- 命令行参数是列表，不经过 shell。tmux 用 load-buffer，psmux 用 send-paste。
+  旧版 psmux 明确不支持 send-paste 时，普通提问才使用 send-keys -l。
 """
 from __future__ import annotations
 
@@ -26,7 +26,7 @@ IS_WIN = sys.platform == "win32"
 NAME_RE = re.compile(r"^[A-Za-z0-9_\-]{1,64}$")       # 会话名：不含 : . 空格（避免目标解析歧义）
 FMT = "\t".join(["#{session_name}", "#{window_index}", "#{pane_index}", "#{pane_id}", "#{pane_pid}",
                  "#{pane_current_command}", "#{pane_dead}", "#{pane_active}", "#{window_name}",
-                 "#{pane_width}", "#{pane_height}", "#{pane_current_path}"])
+                 "#{pane_width}", "#{pane_height}", "#{pane_current_path}", "#{pane_in_mode}"])
 # psmux 的已知安装位置（协作者机器上的便携版位置也放在这里，找不到就跳过）
 PSMUX_CANDIDATES = [r"D:\new-agentomy\latest\psmux-3.4.0\psmux.exe"]
 NO_WINDOW = 0x08000000 if IS_WIN else 0
@@ -37,53 +37,11 @@ class MuxError(Exception):
     pass
 
 
-_NESTED_RE = re.compile(r"^(TMUX|TMUX_PANE|PSMUX_\w*(SESSION|PANE|TARGET|WINDOW|CLIENT)\w*)$", re.I)
+class MuxTimeout(MuxError):
+    """命令超时，无法据此判断目标是否存在或输入是否送达。"""
 
 
-def clean_env(environ, keep_no_color: bool = None) -> dict:
-    """去掉 tmux / psmux 的"当前会话"标记（TMUX、TMUX_PANE、PSMUX_SESSION、PSMUX_TARGET_SESSION……），
-    以及启动器带进来的"关掉颜色"的变量（NO_COLOR、TERM=dumb、FORCE_COLOR=0）：
-    Windows 实测启动器进程带着 NO_COLOR=1、TERM=dumb，它们经由本程序进到 psmux 服务器和外部终端，
-    窗格里的 Claude / Codex 和外部终端于是全是黑白。用户自己设了 NO_COLOR 时保留（见 user_wants_no_color）。"""
-    if keep_no_color is None:
-        keep_no_color = user_wants_no_color()
-    out = {}
-    for k, v in environ.items():
-        if _NESTED_RE.match(k):
-            continue
-        if not keep_no_color and _color_off(k, v):
-            continue
-        out[k] = v
-    return out
-
-
-def _color_off(k: str, v: str) -> bool:
-    ku = k.upper()
-    return ku == "NO_COLOR" or (ku == "TERM" and v.strip().lower() == "dumb") or \
-        (ku == "FORCE_COLOR" and v.strip().lower() in ("0", "false"))
-
-
-def user_wants_no_color() -> bool:
-    """用户是否自己要求不要颜色：SDD_KEEP_NO_COLOR=1，或（Windows）用户/系统环境变量里设了 NO_COLOR。
-    启动器临时带进来的 NO_COLOR 不算（Windows 回执：用户/系统环境里都没有 NO_COLOR，启动器进程里却有）。"""
-    if os.environ.get("SDD_KEEP_NO_COLOR", "").strip() not in ("", "0"):
-        return True
-    if not IS_WIN:
-        return False
-    try:
-        import winreg
-        for root, sub in ((winreg.HKEY_CURRENT_USER, r"Environment"),
-                          (winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment")):
-            try:
-                with winreg.OpenKey(root, sub) as h:
-                    v, _t = winreg.QueryValueEx(h, "NO_COLOR")
-                    if str(v).strip():
-                        return True
-            except OSError:
-                continue
-    except ImportError:
-        pass
-    return False
+from .envutil import clean_env, user_wants_no_color  # 对外仍从 mux 导出（旧调用/测试）
 
 
 @dataclass
@@ -100,6 +58,7 @@ class PaneInfo:
     width: int = 0
     height: int = 0
     path: str = ""
+    in_mode: Optional[bool] = None   # list-panes 这一刻的状态。旧版本不给此字段时再单独读取。
 
     @property
     def target(self) -> str:
@@ -164,7 +123,7 @@ class Mux:
             r = subprocess.run(self.argv(*args), capture_output=True, timeout=timeout or self.timeout,
                                env=self.env(), stdin=subprocess.DEVNULL, creationflags=NO_WINDOW)
         except subprocess.TimeoutExpired:
-            raise MuxError(f"{self.backend} 没有响应（{args[0]}）")
+            raise MuxTimeout(f"{self.backend} 没有响应（{args[0]}）")
         except OSError as e:
             raise MuxError(f"无法运行 {self.backend}：{e}")
         out = r.stdout.decode("utf-8", "replace")
@@ -207,14 +166,14 @@ class Mux:
             f = ln.split("\t")
             if len(f) < 9:
                 continue
-            f += [""] * (12 - len(f))
+            f += [""] * (13 - len(f))
             try:
                 pid = int(f[4] or 0)
             except ValueError:
                 pid = 0
             panes.append(PaneInfo(f[0], f[1], f[2], f[3], pid, f[5], f[6] == "1", f[7] == "1", f[8],
                                   int(f[9] or 0) if f[9].isdigit() else 0, int(f[10] or 0) if f[10].isdigit() else 0,
-                                  f[11]))
+                                  f[11], {"1": True, "0": False}.get(f[12])))
         # 只信任确实属于这个会话的窗格（有的实现会把 -s 理解成全部会话）
         return [p for p in panes if p.session == session]
 
@@ -253,12 +212,11 @@ class Mux:
     def in_mode(self, p: PaneInfo) -> bool:
         """用户是不是正在这个窗格里滚动查看（tmux/psmux 的复制模式）。
         复制模式下按键交给复制模式而不是 Agent：此时按回车只会选中文字，问题就停在输入框里没发出去。
-        只读查询；查不到（旧版 psmux 不认这个格式）当作不在滚动。"""
-        try:
-            out = self.run("display-message", "-p", "-t", self.qualified(p.session, p.window, p.pane),
-                           "#{pane_in_mode}").strip()
-        except MuxError:
-            return False
+        旧版 psmux 不认这个格式时会给空串。进程超时等查询异常要中止发送。"""
+        out = self.run("display-message", "-p", "-t", self.qualified(p.session, p.window, p.pane),
+                       "#{pane_in_mode}").strip()
+        if out not in ("0", "1"):
+            raise MuxError("无法确认窗格是否在滚动查看，已停止发送。请检查 tmux / psmux 版本。")
         return out == "1"
 
     # ------------------------------------------------------------ 写（只有两种）
@@ -333,20 +291,25 @@ class Mux:
                 pass
         return text
 
+    def paste_chunk(self, p: PaneInfo, text: str):
+        """用一次括号粘贴原样放进输入框。psmux 的 send-paste 接收 UTF-8 的 Base64。"""
+        if self.backend != "psmux":
+            self.paste(p, text)
+            return
+        import base64
+        self.run("send-paste", "-t", self.qualified(p.session, p.window, p.pane),
+                 base64.b64encode(text.encode("utf-8")).decode("ascii"))
+
     def paste_whole(self, p: PaneInfo, text: str) -> str:
         """一次调用把整段文字放进输入框（不提交）——Agent 忙的时候插话只能用这种：
         逐字输入的过程中终端里如果冒出确认框，后面的字可能被当成选择。
         - tmux：括号粘贴（paste）；
         - psmux：`send-paste -t 窗格 <UTF-8 的 Base64>`（Windows 实测 psmux 3.4.0 接受，虽然 list-commands 里没有）。
-          多行压成一行（换行处留 ⏎）：不确定 send-paste 里的换行会不会被当成回车提前提交。
+          插话时多行压成一行（换行处留 ⏎），避免折叠成不可核对的粘贴占位符。
           不支持就报 MuxError，此时什么都没有输入（不会退回逐字输入）。返回实际放进去的文字。"""
-        if self.backend != "psmux":
-            return self.paste(p, text)
-        import base64
-        flat = self.one_line(text)
-        self.run("send-paste", "-t", self.qualified(p.session, p.window, p.pane),
-                 base64.b64encode(flat.encode("utf-8")).decode("ascii"))
-        return flat
+        sent = self.one_line(text) if self.backend == "psmux" else text
+        self.paste_chunk(p, sent)
+        return sent
 
     def submit(self, p: PaneInfo):
         """按一次回车（提交输入框里的内容）。"""

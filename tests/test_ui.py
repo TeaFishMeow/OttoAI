@@ -65,7 +65,7 @@ def send_mouse(widget, etype, pos, button=Qt.LeftButton, buttons=Qt.LeftButton):
 
 @pytest.fixture
 def app(qapp, home, monkeypatch):
-    from sdd import ocr
+    from sdd import ocr, theme
     from sdd.app import App
     img, lines = synth_screen()
     monkeypatch.setattr(ocr, "recognize", lambda png, lang="", scale=1.0: [list(map(dict, ln)) for ln in lines])
@@ -73,8 +73,16 @@ def app(qapp, home, monkeypatch):
     a.settings.provider = "mock"
     a.canvas.update_provider_label()
     yield a
+    a.sessions.shutdown()
+    a.explanations.cancel()
+    theme.unsubscribe(a.canvas._on_theme)
+    a.canvas.shutdown_typesetting()
     a.canvas.hide()
     a.tray.hide()
+    a.canvas.deleteLater()
+    a.tray_menu.deleteLater()
+    a.deleteLater()
+    QApplication.sendPostedEvents(None, QEvent.DeferredDelete)
 
 
 def capture(a, img):
@@ -166,6 +174,27 @@ def test_full_canvas_workflow(app):
     assert len(st2.nodes[root.id].attachments[0].strokes) == 1
 
 
+def test_task_finishing_after_qt_shutdown(qapp):
+    import threading
+    import shiboken6
+    from sdd.qtutil import Task
+
+    pending = threading.Event()
+    callbacks = []
+
+    def work(progress):
+        pending.wait(5)
+        progress("正在同步")
+        return "完成"
+
+    task = Task(work, callbacks.append, callbacks.append, callbacks.append).start()
+    task.cancel()
+    shiboken6.delete(task)
+    pending.set()
+    assert wait_until(lambda: task not in Task._alive)
+    assert callbacks == []
+
+
 def test_gloss_workflow(app):
     from sdd.gloss import GlossOverlay
     img, _ = synth_screen()
@@ -196,7 +225,8 @@ def test_gloss_workflow(app):
     send_mouse(ov, QEvent.MouseButtonPress, pos)
     assert ov.popup.isVisible() and ov.popup.term is t
     assert wait_until(lambda: bool(t.detail))
-    assert app.store.explain_cache["backpressure"] == t.detail
+    key = app.store.explanation_key(ov.capture_id, t.text, t.brief)
+    assert app.store.explain_cache[key] == t.detail
     ov.grab().save(os.path.join(ART, "gloss_frozen.png"))
 
     # 跟随模式：蒙版只有划线/工具条可点，其余穿透
@@ -234,6 +264,87 @@ def test_gloss_workflow(app):
     app.canvas.b_hist.setChecked(True)
     assert app.canvas.history.list.count() >= 1
     app.canvas.grab().save(os.path.join(ART, "canvas_history.png"))
+
+
+def test_gloss_early_pin_survives_followup_and_history(app, monkeypatch):
+    import threading
+    from sdd.store import Term
+    img, _ = synth_screen()
+    app._on_gloss_selected(img, img.rect(), None, app.canvas.screen())
+    ov = app.gloss_overlay
+    assert wait_until(lambda: ov.gloss.status == "done")
+    a = Term("a", "调", [25, 20, 30, 22], 1, "调性")
+    b = Term("b", "调", [85, 20, 30, 22], 1, "调整", "改变数值")
+    ov.gloss.terms = [a, b]
+    cid, gid = ov.capture_id, ov.gloss.id
+    gate, calls = threading.Event(), []
+    client = app.client()
+
+    def explain(text, png, context, profile, progress, cancel):
+        calls.append(context)
+        for word in ["正在", "解释"] * 12:
+            progress(word)
+        gate.wait(10)
+        return "以主音为中心组织的音高关系。"
+
+    monkeypatch.setattr(client, "explain", explain)
+    monkeypatch.setattr(app, "client", lambda: client)
+    try:
+        ov.open_term(a)
+        assert wait_until(lambda: "正在解释" in ov.popup.detail.toPlainText())
+        ov._pin(a)
+        ov.open_term(b)
+        assert not ov.popup.b_pin.isChecked()
+        ov.open_term(a)
+        assert ov.popup.b_pin.isChecked()
+        ov._follow_up(a)
+        n = app.store.pinned_node(cid, a.text, a.brief)
+        assert n.answer == a.brief and app.canvas.selected_id == n.id
+        app.open_gloss_view(cid, gid)
+        ov2 = app.gloss_overlay
+        ov2.open_term(a)
+        assert "正在解释" in ov2.popup.detail.toPlainText()
+        gate.set()
+        assert wait_until(lambda: bool(a.detail))
+        assert n.answer == a.detail == ov2.popup.detail.toPlainText()
+        assert len(calls) == 1 and b.detail == "改变数值"
+        assert not app.explanations.pending
+    finally:
+        gate.set()
+        if app.gloss_overlay:
+            app.gloss_overlay.close()
+
+
+def test_gloss_copy_tex_and_keep_selection_while_streaming(app):
+    from sdd.gloss import TermPopup
+    from sdd.mathtex import find_formula
+    popup = TermPopup(app.canvas)
+    formula = r"$\frac{f_2}{f_1}$"
+    start = "两音频率之比 " + formula + "\n\n" + "第一段\n\n" * 40
+    popup.set_detail(start)
+    browser = popup.detail
+    browser.setTextCursor(find_formula(browser.document(), "frac"))
+    browser.copy()
+    assert QApplication.clipboard().text() == formula
+    bar = browser.verticalScrollBar()
+    bar.setValue(50)
+    popup.set_detail(start + "结论")
+    assert bar.value() == 50 and browser.textCursor().hasSelection()
+    browser.copy()
+    assert QApplication.clipboard().text() == formula
+
+
+def test_missing_history_image_keeps_canvas_visible(app, monkeypatch):
+    from sdd.qtutil import image_png
+    img, _ = synth_screen()
+    cap = app.store.add_capture_png(image_png(img), img.width(), img.height())
+    os.remove(app.store.capture_path(cap.id))
+    app.canvas.show_canvas()
+    messages = []
+    monkeypatch.setattr(app.canvas, "flash", messages.append)
+    app.open_gloss_view(cap.id, "")
+    app.open_gloss_view("missing", "")
+    assert len(messages) == 2 and app.canvas.isVisible() and app.gloss_overlay is None
 
 
 def test_annotation_reaches_model(app, fake_api):

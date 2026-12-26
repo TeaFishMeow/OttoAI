@@ -356,7 +356,7 @@ def blockers(store, sessions=None, recorder=None) -> list:
     正在回答的普通提问、Agent 正在回答或等你批准、还有排队没发出的消息、正在录屏。"""
     from .store import PENDING, STREAMING
     out = []
-    if recorder is not None and getattr(recorder, "state", "") == "recording":
+    if recorder is not None and getattr(recorder, "state", "") in ("recording", "stopping"):
         out.append("正在录屏")
     answering = [n for n in store.nodes.values() if n.status in (PENDING, STREAMING)]
     agent_busy = [s for s in store.sessions.values() if s.state in ("busy", "approval")]

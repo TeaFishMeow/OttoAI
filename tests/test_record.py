@@ -5,10 +5,11 @@ import json
 import os
 import shutil
 import subprocess
+import threading
 import time
 
 import pytest
-from PySide6.QtCore import QPoint, QPointF, QRect, Qt
+from PySide6.QtCore import QPoint, QPointF, QRect, Qt, QTimer
 from PySide6.QtGui import QColor, QFont, QImage, QPainter
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
@@ -129,6 +130,7 @@ def test_record_stop_saves_playable_video(app):
     g = Grabber(cut_at=10)
     rec = make_rec(app, g)
     assert app.recorder is rec and rec.state == "recording"
+    assert app.act_rec.text().startswith("完成录屏")
     assert wait_until(lambda: g.k >= 20)
     app.toggle_record()  # 同一个快捷键第二次 = 完成
     assert rec.state == "done" and app.recorder is None
@@ -161,6 +163,7 @@ def test_record_cancel_discards(app):
     rec.cancelled.connect(lambda: got.append(1))
     rec.cancel()
     assert got and rec.state == "cancelled" and app.recorder is None
+    assert app.act_rec.text().startswith("录屏")
     assert not os.path.exists(rec.path)
     assert len(app.store.captures) == n_caps and app.canvas.carry is None
 
@@ -172,7 +175,54 @@ def test_record_no_frames_fails_cleanly(app):
     rec.failed.connect(errs.append)
     rec.stop()
     assert rec.state == "failed" and errs and app.recorder is None
+    assert app.act_rec.text().startswith("录屏")
     assert not os.path.exists(rec.path)
+
+
+def test_record_slow_encoder_services_ui_and_drains_before_close(app, monkeypatch):
+    gate = threading.Event()
+    events = []
+    write = AviWriter.add_jpeg
+
+    def delayed(writer, data):
+        assert gate.wait(5)
+        assert not writer.f.closed
+        write(writer, data)
+        events.append("write")
+
+    def release():
+        events.append("ui")
+        app.toggle_record()  # 此时正在收尾，不能重复开始或关闭
+        gate.set()
+
+    monkeypatch.setattr(AviWriter, "add_jpeg", delayed)
+    rec = make_rec(app, Grabber())
+    for _ in range(15):
+        rec._tick()
+    QTimer.singleShot(20, release)
+    rec.stop()
+    assert events[0] == "ui" and 1 <= events.count("write") <= 9
+    assert rec.state == "done" and not rec._thread.is_alive()
+    assert app.recorder is None and app.selector is None
+    assert len(AviReader(rec.path)) == events.count("write")
+
+
+def test_record_disk_failure_cleans_partial_file_and_allows_retry(app, monkeypatch):
+    def disk_full(*_):
+        raise OSError("disk full")
+
+    failures = []
+    with monkeypatch.context() as m:
+        m.setattr(AviWriter, "close", disk_full)
+        rec = make_rec(app, Grabber())
+        rec.failed.connect(failures.append)
+        rec.stop()
+    assert failures == ["disk full"] and app.recorder is None
+    assert not os.path.exists(rec.path) and rec.cid not in app.store.captures
+    assert app.act_rec.text().startswith("录屏")
+    retry = make_rec(app, Grabber())
+    retry.stop()
+    assert retry.state == "done"
 
 
 def test_record_auto_stops_at_max(app):

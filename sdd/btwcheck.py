@@ -53,17 +53,20 @@ def drive_dialog(question: str, pick_tid: str = "", seen: dict = None, load_time
         if "state" not in seen:
             seen["state"] = diag.window_state(dlg)
         if dlg.list is not None:
-            if not dlg.status.text().startswith(("共", "没有", "读取失败")) and time.time() - t0 < load_timeout:
+            if not dlg.done_loading and time.time() - t0 < load_timeout:
                 QTimer.singleShot(30, step)
                 return
             seen["load_secs"] = round(time.time() - t0, 2)
-            seen["status"] = dlg.status.text()
+            seen["status"] = dlg.status.text() or f"{len(dlg.records)} 段"
             ids = [r.session_id for r in dlg.records]
             seen["rows"] = len(ids)
             if pick_tid:
-                seen["found"] = pick_tid in ids
-                if pick_tid in ids:
-                    dlg.list.setCurrentRow(ids.index(pick_tid))
+                # 扫描和打开列表之间，目标可能被移走或被更新的记录挤出列表。
+                seen["found"] = ids.count(pick_tid) == 1
+                if not seen["found"]:
+                    dlg.reject()
+                    return
+                dlg.list.setCurrentRow(ids.index(pick_tid))
         dlg.edit.setPlainText(question)
         seen["ok_enabled"] = dlg.ok_btn.isEnabled()
         dlg.ok_btn.click()
@@ -108,7 +111,8 @@ def run(arg: str = "", ask: bool = True, out_path: str = "") -> int:
 
     # 2 记录 + 画布存档里的会话（只读）
     t = time.monotonic()
-    recs = transcripts.recent_records(transcripts.PICK_LIMIT)          # 和顺便问的列表一样多
+    recs = transcripts.recent_records(transcripts.PICK_LIMIT,
+                                      index=os.path.join(real_home, "record_index.json"))   # 和顺便问的列表一样多
     secs = time.monotonic() - t
     ids = {r.session_id: r for r in recs}
     log(f"  本机记录：{len(recs)} 段，用时 {secs:.2f}s")
@@ -239,6 +243,7 @@ def run(arg: str = "", ask: bool = True, out_path: str = "") -> int:
             if w is not None:
                 w.hide()
         app.tray.hide()
+        c.shutdown_typesetting()
         agents.kill_all()
         for nid in list(app.sessions._forks):
             app.sessions.stop_fork(nid)

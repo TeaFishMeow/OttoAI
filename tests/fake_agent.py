@@ -82,7 +82,8 @@ def _record(entry):
     os.makedirs(os.path.dirname(_record_path()), exist_ok=True)
     entry.setdefault("cwd", os.getcwd())
     entry.setdefault("sessionId", SESSION)
-    entry.setdefault("timestamp", time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime()) + f".{int(time.time() * 1000) % 1000:03d}Z")
+    seconds, millis = divmod(time.time_ns() // 1_000_000, 1000)
+    entry.setdefault("timestamp", time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(seconds)) + f".{millis:03d}Z")
     with open(_record_path(), "a", encoding="utf-8") as f:
         f.write(json.dumps(entry, ensure_ascii=False) + "\n")
 
@@ -100,7 +101,7 @@ def write_pid_file():
 
 transcript = [" ✻ Claude Code (synthetic test double)", "   cwd: " + os.getcwd(), ""]
 buf = ""
-pasted = False          # 输入框里的多行来自括号粘贴（显示成 [Pasted text]）还是 Ctrl+J（按行显示）
+pasted = False          # 真实 Claude 把单次含至少三个换行的粘贴折叠成 [Pasted text]
 status = ""
 dialog = None
 
@@ -333,6 +334,7 @@ def main():
     dec = codecs.getincrementaldecoder("utf-8")()
     pasting = False
     pending = ""
+    paste_start = 0
     try:
         draw()
         while True:
@@ -343,9 +345,11 @@ def main():
             while pending:
                 if pending.startswith("\x1b[200~"):
                     pasting, pending = True, pending[6:]
+                    paste_start = len(buf)
                     continue
                 if pending.startswith("\x1b[201~"):
                     pasting, pending = False, pending[6:]
+                    pasted |= buf.count("\n", paste_start) >= 3
                     draw()
                     continue
                 if pending.startswith("\x1b") and len(pending) < 6 and \
@@ -357,7 +361,6 @@ def main():
                     continue
                 if pasting:
                     buf += "\n" if ch in "\r\n" else ch
-                    pasted = True
                 elif ch == "\n":                      # Ctrl+J：换行，不提交
                     if not NO_CJ:
                         buf += "\n"

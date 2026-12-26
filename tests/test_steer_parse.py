@@ -1,6 +1,8 @@
 """0.6.6：Agent 回答过程中插进来的追问、每一轮的工作过程（steps）。记录格式照本机 Claude Code 2.1.332 / Codex 的结构合成。"""
 import json
 
+import pytest
+
 from sdd import transcripts
 
 
@@ -129,6 +131,99 @@ def test_codex_user_message_inside_running_task_is_a_steer(tmp_path):
     t = transcripts.parse_codex(_write(tmp_path, f"rollout-2026-11-29T00-00-00-{sid}.jsonl", rows))
     assert [x.prompt for x in t.turns] == ["修测试", "下一问"]
     assert t.turns[0].complete and t.turns[0].answer == "好了"
+
+
+@pytest.mark.parametrize("kind", ["claude", "codex"])
+def test_append_matches_full_parse_including_partial_lines(tmp_path, monkeypatch, kind):
+    path = tmp_path / "record.jsonl"
+    if kind == "claude":
+        rows = [_user("先检查"),
+                _asst("m1", [{"type": "text", "text": "正在看"}]),
+                _asst("m1", [{"type": "tool_use", "id": "tool1", "name": "Read", "input": {}}]),
+                {"type": "queue-operation", "operation": "enqueue", "content": "继续"},
+                {"type": "attachment", "attachment": {"type": "queued_command", "prompt": "继续"}},
+                _asst("m2", [{"type": "text", "text": "第一段"}]),
+                _asst("m2", [{"type": "text", "text": "第二段 🎹"}], "end_turn"),
+                _user("再检查"), _user("[Request interrupted by user]")]
+        parse = transcripts.parse_claude
+    else:
+        rows = [{"type": "session_meta", "payload": {"id": "session", "cwd": "/w"}},
+                _ev("task_started"), _ev("user_message", message="先检查"),
+                _ri(type="message", role="user", content=[{"text": "先检查"}]),
+                _ri(type="function_call", name="shell", arguments="{}"),
+                _ri(type="function_call_output", output="A" * (transcripts.BULKY * 6)),
+                _ev("agent_message", phase="commentary", message="正在看"),
+                _ri(type="message", role="user", content=[{"text": "继续"}]),
+                _ev("task_complete", last_agent_message="两段 🎹"),
+                _ev("task_started"), _ev("user_message", message="再检查"), _ev("turn_aborted")]
+        parse = transcripts.parse_codex
+
+    positions = []
+    original = transcripts._rows
+
+    def track(stream, size):
+        positions.append(stream.tell())
+        return original(stream, size)
+
+    monkeypatch.setattr(transcripts, "_rows", track)
+    snapshots = []
+    for row in rows:
+        line = (json.dumps(row, ensure_ascii=False) + "\n").encode()
+        start = path.stat().st_size if path.exists() else 0
+        for chunk in (line[:27], line[27:]):
+            if not chunk:
+                continue
+            with path.open("ab") as f:
+                f.write(chunk)
+            result = transcripts.load(kind, str(path))
+            assert positions[-1] == start
+            assert transcripts.load(kind, str(path)) is result
+            expected = parse(str(path))
+            snapshots.append((result, expected))
+    assert all(saved == expected for saved, expected in snapshots)
+    assert len(result.turns) == 2 and result.turns[0].steers == ["继续"]
+    assert result.turns[-1].interrupted and result.turns[-1].complete
+
+    # 同一路径重写，既可能截短，也可能比原来更长。
+    path.write_bytes(b'{"type":"invalid"}' + b" " * (path.stat().st_size + 10) + b"\n")
+    assert not transcripts.load(kind, str(path)).turns
+    assert positions[-1] == 0
+    path.write_bytes(b"{}\n")
+    assert not transcripts.load(kind, str(path)).turns
+    assert positions[-1] == 0
+
+
+def test_repeated_steers_and_final_response_survive_partial_event_stream():
+    rows = [_ev("task_started"), _ev("user_message", message="开始"),
+            _ri(type="message", role="user", content=[{"text": "开始"}]),
+            _ev("agent_message", message="检查中"),
+            _ev("user_message", message="继续"),
+            _ri(type="message", role="user", content=[{"text": "继续"}]),
+            _ri(type="message", role="user", content=[{"text": "继续"}]),
+            _ri(type="message", role="assistant", phase="final_answer", content=[{"text": "结果"}]),
+            _ev("task_complete")]
+    turn, = transcripts.parse_codex("record.jsonl", rows).turns
+    assert turn.complete and turn.answer == "结果" and turn.steers == ["继续", "继续"]
+    enqueue = {"type": "queue-operation", "operation": "enqueue", "content": "继续"}
+    claude = transcripts.parse_claude("record.jsonl", [_user("开始"), enqueue, enqueue,
+        {"type": "attachment", "attachment": {"type": "queued_command", "prompt": "继续"}}])
+    assert claude.queued == ["继续"] and claude.turns[0].steers == ["继续"]
+
+
+def test_malformed_records_do_not_block_later_answers():
+    invalid = [{"type": "session_meta", "payload": {"id": {}, "cwd": [1]}},
+               _ri(type="message", role="user", content=2),
+               _ev("item_completed", item={"type": []}),
+               _ev("item_completed", item={"type": "UserMessage", "content": True})]
+    rec = transcripts.parse_codex("q.jsonl", invalid + [
+        _ev("user_message", message="问题"), _ri(type="function_call", name={}, arguments="[]"),
+        _ev("task_complete", last_agent_message="结果")])
+    assert [(t.prompt, t.answer) for t in rec.turns] == [("问题", "结果")]
+    rec = transcripts.parse_claude("q.jsonl", [
+        _user("问题"), _asst({}, [{"type": "tool_use", "id": [], "name": {}}]),
+        {"type": "attachment", "attachment": {"type": "queued_command", "prompt": [{"text": 42}]}},
+        _asst("final", [{"type": "text", "text": "结果"}], "end_turn")])
+    assert [(t.prompt, t.answer) for t in rec.turns] == [("问题", "结果")]
 
 
 def test_tool_titles():

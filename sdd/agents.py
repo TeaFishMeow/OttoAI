@@ -330,6 +330,10 @@ def _flatten(system: str, turns, for_codex: bool):
             head = "【用户·当前问题】" if (role == "user" and last) else ("【用户】" if role == "user" else "【助手之前的回答】")
             blocks.append(("text", "\n" + head))
         for im in imgs:
+            if not im.png:                 # 只有文字说明（例如原图文件已丢失）：不占图片序号、不写空文件
+                if im.label:
+                    blocks.append(("text", im.label))
+                continue
             images.append(im)
             k = len(images)
             if for_codex:

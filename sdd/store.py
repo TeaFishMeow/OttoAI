@@ -80,7 +80,7 @@ class Attachment:
 # Node.status
 DRAFT, PENDING, STREAMING, DONE, ERROR = "draft", "pending", "streaming", "done", "error"
 # Node.mode: auto 由结构决定；其余是用户显式覆盖
-MODES = ("auto", "dot", "card", "open")
+MODES = ("auto", "dot", "prompt", "card", "open")
 
 
 @dataclass
@@ -100,7 +100,7 @@ class Node:
     #                                 | "fork"（0.6.0：从 Agent 会话一次性分叉出的叶子，不属于会话链、不能追问）
     created: float = field(default_factory=time.time)
     session_id: str = ""           # 0.5.0：属于哪个 Agent 会话（空 = 普通画布节点）
-    meta: dict = field(default_factory=dict)   # 会话一轮的簿记：delivered / echo / sent_at / files …
+    meta: dict = field(default_factory=dict)   # 会话簿记、划线语境、整理时的位置等
 
 
 @dataclass
@@ -141,6 +141,13 @@ class AgentSession:
     aligned: str = ""              # 0.5.4：链上的节点已经和哪一段记录逐轮对齐过（补全回答、补上漏掉的轮次）
     parser: int = PARSER_VERSION   # 0.6.6：记下 tindex 时用的是哪一版记录解析（轮次编号可能变，见 load）
     queue_paused: str = ""         # 0.6.6：排队的消息暂停发送的原因（空 = 不暂停）。上一轮出错、被中断、程序重启后都会暂停
+    skipped_turns: dict = field(default_factory=dict)    # 记录 id → 删除的轮次编号。相同文字以后可以再问。
+
+    def skip_record(self, index: int, key: str) -> bool:
+        if index in self.skipped_turns.get(self.transcript_id, ()):
+            return True
+        # 老存档只有识别键。仅在补齐早期缺口时使用，不能挡住用户以后再说「继续」。
+        return bool(key and index <= self.tindex and key in self.skip_keys)
 
     @property
     def target(self) -> str:
@@ -184,10 +191,13 @@ class Store:
         self.nodes: dict[str, Node] = {}
         self.glosses: dict[str, Gloss] = {}
         self.sessions: dict[str, AgentSession] = {}
-        self.explain_cache: dict[str, str] = {}      # 术语小写 -> 详细解释（跨会话复用）
+        self.explain_cache: dict[str, str] = {}      # 同一张截图、同一语义下复用
         self.loaded_version = self.VERSION
         self._listeners: list[Callable[[str, object], None]] = []
         self._lock = threading.RLock()
+        self._write_lock = threading.Lock()
+        self._revision = 0
+        self._written = 0
         self.load()
 
     # ---------- 监听 ----------
@@ -204,10 +214,43 @@ class Store:
         return os.path.join(self.data_dir, "store.json")
 
     def load(self):
-        if not os.path.exists(self.path):
-            return
-        with open(self.path, "r", encoding="utf-8") as f:
+        """先读正式存档，再尝试写完但还没换名的临时文件。
+
+        只有内容无法解析时才隔离原件。读取或换名失败必须中止启动，
+        否则稍后的自动保存会把暂时打不开的存档覆盖成空画布。
+        """
+        self.load_error = ""
+        kept = []
+        for path in (self.path, self.path + ".tmp"):
+            try:
+                self._load_from(path)
+            except FileNotFoundError:
+                continue
+            except (ValueError, KeyError, TypeError, AttributeError, OverflowError, RecursionError):
+                self._reset()
+                stamp = time.strftime("%Y%m%d-%H%M%S")
+                name = f"store.corrupt-{stamp}-{uuid.uuid4().hex[:10]}.json"
+                os.replace(path, os.path.join(self.data_dir, name))
+                kept.append(name)
+                continue
+            if path != self.path:
+                os.replace(path, self.path)
+                self.load_error = "已从上次保存的临时文件恢复画布。"
+            break
+        if kept:
+            action = self.load_error or "已从空画布开始。"
+            self.load_error = f"画布存档损坏，{action}原文件已保留为 {'、'.join(kept)}"
+
+    def _reset(self):
+        self.captures, self.nodes, self.glosses, self.sessions = {}, {}, {}, {}
+        self.explain_cache = {}
+        self.loaded_version = self.VERSION
+
+    def _load_from(self, path: str):
+        with open(path, "r", encoding="utf-8") as f:
             d = json.load(f)
+        if not isinstance(d, dict):
+            raise ValueError("存档顶层不是对象")
         self.loaded_version = int(d.get("version", 1))
         self.captures = {c["id"]: Capture(**_known(Capture, c)) for c in d.get("captures", [])}
         migrated = set()
@@ -216,6 +259,7 @@ class Store:
             ses.state, ses.state_detail = "unknown", ""
             if int(s.get("parser", 0)) < PARSER_VERSION and ses.provider == "codex":
                 ses.tindex, ses.aligned = -1, ""       # 轮次编号变了：下次核对时按提问文字重新对齐
+                ses.skipped_turns = {}
                 migrated.add(ses.id)
             ses.parser = PARSER_VERSION
             self.sessions[ses.id] = ses
@@ -250,7 +294,12 @@ class Store:
                 gl.status = "error"
                 gl.error = "中断"
             self.glosses[gl.id] = gl
-        self.explain_cache = d.get("explain_cache", {})
+        self.explain_cache = d.get("explain_cache") or {}
+
+    @staticmethod
+    def explanation_key(capture_id: str, text: str, brief: str) -> str:
+        # 旧版仅以词的小写作键，无法判断来自哪个语境。旧解释仍随各自的 Term.detail 保留。
+        return json.dumps([capture_id, text.strip(), brief.strip()], ensure_ascii=False)
 
     def to_dict(self) -> dict:
         with self._lock:
@@ -260,21 +309,40 @@ class Store:
                 "nodes": [asdict(n) for n in self.nodes.values()],
                 "glosses": [asdict(g) for g in self.glosses.values()],
                 "sessions": [asdict(s) for s in self.sessions.values()],
-                "explain_cache": self.explain_cache,
+                "explain_cache": self.explain_cache.copy(),
             }
 
     @property
     def backup_path(self) -> str:
         return os.path.join(self.data_dir, "store.v1.backup.json")
 
+    def prepare_save(self):
+        """在修改节点的线程取快照。后台写入时画布可以继续接收输入和回答。"""
+        with self._lock:
+            self._revision += 1
+            return self._revision, self.to_dict()
+
+    def write_snapshot(self, snapshot):
+        revision, data = snapshot
+        with self._write_lock:
+            # 隐藏、退出或升级时的同步保存可能先落盘。较早的后台任务不能覆盖它。
+            if revision <= self._written:
+                return
+            self._write(data)
+            self._written = revision
+
     def save(self):
-        d = self.to_dict()
+        self.write_snapshot(self.prepare_save())
+
+    def _write(self, d):
         if self.loaded_version < self.VERSION and os.path.exists(self.path) and not os.path.exists(self.backup_path):
             # 迁移：第一次用新格式覆盖旧文件前，原样留一份（0.4.x 读不了 0.5 的新字段时可以回退）
             shutil.copy2(self.path, self.backup_path)
         tmp = self.path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(d, f, ensure_ascii=False, indent=1)
+            f.write(json.dumps(d, ensure_ascii=False, separators=(",", ":")))
+            f.flush()
+            os.fsync(f.fileno())        # 先落盘再换名：否则断电后可能换来一个空的 store.json
         os.replace(tmp, self.path)
         self.loaded_version = self.VERSION
 
@@ -320,6 +388,16 @@ class Store:
     def children(self, nid: Optional[str]) -> list[Node]:
         return sorted((n for n in self.nodes.values() if n.parent == nid), key=lambda n: n.created)
 
+    def child_index(self) -> dict:
+        """一次遍历的临时索引。与 children 一样，时间相同的节点按插入顺序排列。"""
+        kids = {}
+        for n in self.nodes.values():
+            kids.setdefault(n.parent, []).append(n.id)
+        for siblings in kids.values():
+            if len(siblings) > 1:
+                siblings.sort(key=lambda nid: self.nodes[nid].created)
+        return kids
+
     def chain_children(self, nid: Optional[str]) -> list[Node]:
         """会话链上的下一轮（不含一次性分叉出的叶子）。"""
         return [c for c in self.children(nid) if c.origin != "fork"]
@@ -328,9 +406,10 @@ class Store:
         return self.children(None)
 
     def path_to(self, nid: str) -> list[Node]:
-        out = []
+        out, seen = [], set()
         cur = self.nodes.get(nid)
-        while cur is not None:
+        while cur is not None and cur.id not in seen:
+            seen.add(cur.id)
             out.append(cur)
             cur = self.nodes.get(cur.parent) if cur.parent else None
         return list(reversed(out))
@@ -397,12 +476,21 @@ class Store:
     def session_chain(self, sid: str) -> list[Node]:
         """会话头 → 链尾（含会话头）。"""
         ses = self.sessions.get(sid)
-        out = []
         cur = self.nodes.get(ses.root) if ses else None
-        while cur is not None:
+        if cur is None:
+            return []
+        # 同步、排队和悬停操作都会走这条路径。每轮全表找一次孩子会让长会话阻塞界面。
+        following = {}
+        for n in self.nodes.values():
+            if n.origin != "fork" and n.parent is not None:
+                old = following.get(n.parent)
+                if old is None or n.created < old.created:
+                    following[n.parent] = n
+        out, seen = [], set()
+        while cur is not None and cur.id not in seen:
+            seen.add(cur.id)
             out.append(cur)
-            kids = self.chain_children(cur.id)
-            cur = kids[0] if kids else None
+            cur = following.get(cur.id)
         return out
 
     def session_tail(self, sid: str) -> Optional[Node]:
@@ -430,9 +518,10 @@ class Store:
 
     def settled_tail(self, sid: str) -> Optional[Node]:
         """链上最后一个已经发出（或者正在进行）的节点：排队的消息之前的那一个。"""
-        block = self.pending_block(sid)
-        ch = self.session_chain(sid)
-        return ch[len(ch) - len(block) - 1] if ch else None
+        chain = self.session_chain(sid)
+        while len(chain) > 1 and chain[-1].status == DRAFT:
+            chain.pop()
+        return chain[-1] if chain else None
 
     def unlink(self, nid: str) -> Optional[str]:
         """从链上拿掉一个节点，它的下一轮接到它的父节点上（不像 delete_subtree 那样连后面的一起删）。"""
@@ -469,14 +558,24 @@ class Store:
             chain = self.session_chain(sid)
             if after not in chain:
                 return []
-            old = self.chain_children(after.id)     # 一次性分叉的叶子留在原来那一轮下面
+            siblings = self.children(after.id)
+            old = [n for n in siblings if n.origin != "fork"]
+            # 接在链尾时避开已有的分叉，和直接新增一轮时的摆放规则一致。
+            y0 = after.y
+            if not old or old[0].status == DRAFT:
+                forks = [n.y for n in siblings if n.origin == "fork"]
+                if forks:
+                    y0 = max(forks) + 300
             for n in chain[chain.index(after) + 1:]:
                 n.x += step * len(rows)
+                if n.meta.get("home"):
+                    x, y = n.meta["home"]
+                    n.meta["home"] = [x + step * len(rows), y]
             out, parent = [], after
             for i, (prompt, answer) in enumerate(rows):
                 n = Node(new_id("n"), parent.id, prompt or "（终端里的一轮）", [], answer or "", DONE,
                          origin="terminal", session_id=sid)
-                n.x, n.y = after.x + step * (i + 1), after.y
+                n.x, n.y = after.x + step * (i + 1), y0
                 n.meta = dict(meta or {}, key=echo_key(prompt))
                 self.nodes[n.id] = n
                 out.append(n)
@@ -507,10 +606,19 @@ class Store:
         return x, y
 
     def delete_subtree(self, nid: str):
-        for c in self.children(nid):
-            self.delete_subtree(c.id)
-        self.nodes.pop(nid, None)
-        self.changed("delete", nid)
+        # 终端历史可以比 Python 递归上限更长。按原来的子节点优先顺序通知监听者。
+        kids = self.child_index()
+        stack, seen, order = [nid], set(), []
+        while stack:
+            current = stack.pop()
+            if current in seen:
+                continue
+            seen.add(current)
+            order.append(current)
+            stack.extend(kids.get(current, ()))
+        for current in reversed(order):
+            self.nodes.pop(current, None)
+            self.changed("delete", current)
 
     # ---------- 划线 ----------
     def add_gloss(self, capture_id: str) -> Gloss:
@@ -550,30 +658,49 @@ class Store:
     def pin_prompt(term_text: str) -> str:
         return f"「{term_text}」是什么意思？"
 
-    def pinned_node(self, capture_id: str, term_text: str) -> Optional[Node]:
-        """这张图上的这个词是否已经钉到画布（按 来源=划线 + 同一张图 + 同一个问题 识别，不改数据格式）。"""
-        want = self.pin_prompt(term_text)
-        for n in self.nodes.values():
-            if n.origin == "gloss" and n.prompt == want and n.attachments \
-                    and n.attachments[0].capture_id == capture_id:
-                return n
-        return None
+    def _legacy_brief(self, capture_id: str, text: str, node: Node) -> str:
+        """旧版没有记录词义。优先用钉词时画的方框定位，其次用答案匹配。"""
+        terms = [t for g in self.glosses.values() if g.capture_id == capture_id
+                 for t in g.terms if t.text.strip() == text]
+        strokes = node.attachments[0].strokes
+        if strokes and strokes[0].points:
+            for t in terms:
+                if strokes[0].points[0] == [t.rect[0] - 3, t.rect[1] - 3]:
+                    return t.brief.strip()
+        for t in terms:
+            if node.answer in (t.brief, t.detail):
+                return t.brief.strip()
+        return terms[0].brief.strip() if terms else ""
 
-    def pinned_texts(self, capture_id: str) -> set:
-        out = set()
+    def pinned_terms(self, capture_id: str) -> dict[tuple[str, str], Node]:
+        """同一张图里的同形词可以有不同解释。用和解释缓存相同的语境识别。"""
+        out = {}
         for n in self.nodes.values():
             if n.origin == "gloss" and n.attachments and n.attachments[0].capture_id == capture_id \
                     and n.prompt.startswith("「") and n.prompt.endswith("」是什么意思？"):
-                out.add(n.prompt[1:-len("」是什么意思？")])
+                text = n.prompt[1:-len("」是什么意思？")].strip()
+                brief = n.meta.get("gloss_brief")
+                if brief is None:
+                    brief = self._legacy_brief(capture_id, text, n)
+                out.setdefault((text, brief), n)
         return out
 
+    def pinned_node(self, capture_id: str, term_text: str, brief: Optional[str] = None) -> Optional[Node]:
+        pins = self.pinned_terms(capture_id)
+        if brief is None:
+            return next((n for (text, _), n in pins.items() if text == term_text.strip()), None)
+        return pins.get((term_text.strip(), brief.strip()))
+
+    def pinned_texts(self, capture_id: str) -> set:
+        return {text for text, _ in self.pinned_terms(capture_id)}
+
     def pin_count(self, capture_id: str) -> int:
-        return len(self.pinned_texts(capture_id))
+        return len(self.pinned_terms(capture_id))
 
     def pin_term(self, gloss: Gloss, term: Term, parent: Optional[str] = None) -> Node:
         """把一个划线术语钉到画布：变成一个普通的、已回答的问答节点，之后可以从它分叉。
-        同一个词再钉一次不会产生重复节点，而是返回已有的那个。"""
-        old = self.pinned_node(gloss.capture_id, term.text)
+        同一个词义再钉一次返回已有的节点。"""
+        old = self.pinned_node(gloss.capture_id, term.text, term.brief)
         if old is not None:
             return old
         if parent and self.nodes.get(parent) is not None and self.nodes[parent].session_id:
@@ -581,6 +708,7 @@ class Store:
         ans = term.detail or term.brief
         n = self.add_node(parent, self.pin_prompt(term.text), [gloss.capture_id], DONE,
                           answer=ans, origin="gloss")
+        n.meta["gloss_brief"] = term.brief.strip()
         # 在图上框出这个词，方便日后回看上下文
         x, y, w, h = term.rect
         pad = 3

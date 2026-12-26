@@ -150,6 +150,109 @@ def test_queue_store_helpers_and_menu_actions(app):
     assert [x.prompt for x in st.queue_of(ses.id)] == ["二（改过）", "三"]
 
 
+def test_terminal_drafts_follow_the_session_and_queue_edits_follow_the_message(app, monkeypatch):
+    from sdd.store import DONE, DRAFT, AgentSession
+    st, c, mgr = app.store, app.canvas, app.sessions
+    c.show_canvas()
+    ses = AgentSession("s-a", "tmux", "alpha", "claude", "0", "0", "%1")
+    head = st.add_session(ses)
+    other = st.add_session(AgentSession("s-b", "tmux", "beta", "claude", "0", "0", "%2"))
+    a = st.add_node(head.id, "上次", (), DONE, answer="x", session_id=ses.id)
+    q = st.add_node(a.id, "排队", (), DRAFT, session_id=ses.id)
+    q.meta["queue"] = {"at": 0}
+    c.sync()
+    c.select(a.id, frame=False)
+    edit = c.composer.edit
+    edit.setPlainText("接到 alpha 链尾")
+    c.select(other.id, frame=False)
+    assert not edit.toPlainText()
+    edit.setPlainText("接到 beta 链尾")
+    c.select(head.id, frame=False)
+    assert edit.toPlainText() == "接到 alpha 链尾"
+    c.select(q.id, frame=False)
+    assert edit.toPlainText() == q.prompt
+    assert c.composer.b_send.text() == "保存" and not c.composer.steering
+    edit.setPlainText("/btw 正在修改")
+    sent = []
+    monkeypatch.setattr(mgr, "submit", sent.append)
+    monkeypatch.setattr(mgr, "QUEUE_IDLE_CHECKS", 1)
+    mgr._dispatch(ses, "idle")
+    assert not sent and q.prompt == "排队"
+    c.on_send(edit.toPlainText())
+    mgr._dispatch(ses, "idle")
+    assert sent == [q] and q.prompt == "/btw 正在修改"
+    c.select(a.id, frame=False)
+    assert edit.toPlainText() == "接到 alpha 链尾"
+    c.select(other.id, frame=False)
+    assert edit.toPlainText() == "接到 beta 链尾"
+
+
+def test_image_queue_next_message_and_empty_edit_do_not_overwrite(app, monkeypatch):
+    from sdd.store import DONE, DRAFT, PENDING, AgentSession
+    st, c, mgr = app.store, app.canvas, app.sessions
+    c.show_canvas()
+    ses = AgentSession("images", "psmux", "isolated", "claude", "0", "0", "%1")
+    head = st.add_session(ses)
+    running = st.add_node(head.id, "进行中", (), PENDING, session_id=ses.id)
+    photo = st.add_node(running.id, "", ["test-image"], DRAFT, session_id=ses.id)
+    monkeypatch.setattr(mgr, "check", lambda *_: None)
+    monkeypatch.setattr(mgr, "steer_block", lambda *_: "")
+    c.sync()
+    c.select(photo.id, frame=False)
+    edit = c.composer.edit
+    for text in ("看这张图", "然后呢？"):
+        assert c.composer.b_send.text() == "排队"
+        edit.setPlainText(text)
+        QTest.keyClick(edit, Qt.Key_Return)
+        assert c.selected_id == running.id and not edit.toPlainText()
+    first, second = st.queue_of(ses.id)
+    assert first is photo and photo.prompt == "看这张图" and second.prompt == "然后呢？"
+    assert photo.attachments[0].capture_id == "test-image"
+
+    edit.setPlainText("后面的草稿")
+    c.select(first.id, frame=False)
+    edit.clear()
+    running.status = DONE
+    sent = []
+    monkeypatch.setattr(mgr, "submit", sent.append)
+    monkeypatch.setattr(mgr, "QUEUE_IDLE_CHECKS", 1)
+    mgr.active = False
+    mgr._dispatch(ses, "idle")
+    assert not sent and not mgr._timer.isActive()
+    c.select(second.id, frame=False)
+    c.select(first.id, frame=False)
+    assert not edit.toPlainText() and first.prompt == "看这张图"
+    c.composer.b_revert.click()
+    assert c.selected_id == running.id and edit.toPlainText() == "后面的草稿"
+    assert "compose" not in first.meta and first.prompt == "看这张图"
+    mgr._dispatch(ses, "idle")
+    assert sent == [first]
+
+
+def test_hidden_session_polling_only_runs_for_an_active_queue(app, monkeypatch):
+    from sdd.store import AgentSession, DRAFT
+    mgr, st = app.sessions, app.store
+    mgr.active = False
+    ses = AgentSession("s-q", "tmux", "test", "claude", "0", "0", "%1")
+    head = st.add_session(ses)
+    assert not mgr._timer.isActive()
+    mgr.active = True
+    assert mgr._timer.isActive()
+    mgr.active = False
+    assert not mgr._timer.isActive()
+    q = st.add_node(head.id, "队首", (), DRAFT, session_id=ses.id)
+    q.meta["queue"] = {"at": 0}
+    st.changed("node", q)
+    assert mgr._timer.isActive()
+    mgr.pause_queue(ses.id, "暂停")
+    assert not mgr._timer.isActive()
+    monkeypatch.setattr(mgr, "check", lambda _: None)
+    mgr.resume_queue(ses.id)
+    assert mgr._timer.isActive()
+    st.delete_subtree(q.id)
+    assert not mgr._timer.isActive()
+
+
 # ================================================================ 插话：只用 tmux，有任何不对就不按回车
 @needs_tmux
 def test_steer_goes_into_the_running_turn(app, agent, cfg, monkeypatch):

@@ -35,6 +35,21 @@ def test_sgr_survives_and_dim_marks_placeholder():
     assert lines[0].text == "hello"
 
 
+@pytest.mark.parametrize("color", ["38;5;153", "38;2;183;199;255", "38:2::183:199:255"])
+def test_claude_highlighted_slash_command_is_unsent_user_input(color):
+    rule = "─" * 60
+    lines = ["❯ 上一问", "● 已完成", "", "  ❯ /clear          Start a new session", rule,
+             f"❯\xa0\x1b[{color}m/clear\x1b[0m", rule]
+    screen = scr.parse("\n".join(lines), "claude")
+    assert (screen.state, screen.draft) == ("draft", "/clear")
+    assert [turn.prompt for turn in screen.turns] == ["上一问"]
+
+
+def test_ansi_color_components_do_not_leak_into_text_style():
+    line, = scr.parse_ansi("\x1b[38;5;246m占位\x1b[38;5;231m输入\x1b[38;2;2;90;39m文本\x1b[39m结束")
+    assert line.visible() == "输入文本结束"
+
+
 # ---------------------------------------------------------------- Windows 实测：空闲
 @pytest.mark.parametrize("name,provider,cursor", [
     ("claude-idle.ansi", "claude", (2, 27)),

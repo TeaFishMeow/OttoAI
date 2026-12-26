@@ -63,8 +63,8 @@ class UpdateController(QObject):
                 if manual or rel.version not in self._announced:
                     self._announced.add(rel.version)
                     how = "点这里升级" if self.kind != "source" else "点这里打开下载页"
-                    self.app.notify(f"说的道理 {rel.version} 可以升级",
-                                    f"当前 {__version__}。{how}，也可以从托盘菜单升级。", kind="update")
+                    self.app.notify(f"说的道理 {rel.version}", f"{__version__} → {rel.version} · {how}",
+                                    kind="update")
                 return
             self.state = "idle" if prev != "available" else prev
             self.changed.emit()
@@ -121,7 +121,7 @@ class UpdateController(QObject):
             self.state, self.detail = "failed", msg
             self.changed.emit()
             diag.log("update.failed", version=rel.version, error=msg)
-            self.app.notify("升级没有完成", f"{msg}\n当前版本照常使用，可以稍后在托盘菜单重试。")
+            self.app.notify("升级没有完成", msg)
 
         self._task = run_task(work, done, fail, on_progress, with_cancel=True)
 
@@ -156,7 +156,7 @@ class UpdateController(QObject):
                 self.changed.emit()
                 if first:
                     self.app.notify(f"{self.release.version} 已下载",
-                                    f"等{text.split('（')[0]}后自动升级。托盘菜单里可以现在就升级或取消。")
+                                    f"等{text.split('（')[0]}后自动升级")
             return
         # A user can start a turn directly in the terminal while the canvas is hidden.
         # Wait for an observation made after the download before handing off the app.
